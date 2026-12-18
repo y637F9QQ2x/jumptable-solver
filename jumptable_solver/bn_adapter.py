@@ -4,20 +4,21 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
 
-from .core.errors import AnalysisCancelled, LimitError, ParseError
+from .core.errors import AnalysisCancelled, ParseError
 from .core.evaluate import case_labels, evaluate
 from .core.expr import constants
 from .core.idiom import check_idiom, format_idiom, table_extent, value_extent
-from .core.model import (DEFAULT_SLACK, MAX_CASE, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_SITES, MAX_SSA_EXPANSIONS,
-                         MAX_TABLE_BYTES, MIN_CASE, U64, VALUE_SIZES, ArchInfo, ExprNode, Idiom, LoadExtent,
-                         RemainingRow, ResolvedSite, Segment, SegmentMap, Site, Solution, SolvedRow, TableVar,
-                         TruncationFinding, VRange, arch_profile, normalize_target)
+from .core.model import (CANCEL_POLL, DEFAULT_SLACK, MAX_CASE, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_SITES,
+                         MAX_SSA_EXPANSIONS, MAX_TABLE_BYTES, MIN_CASE, U64, VALUE_SIZES, ArchInfo, ExprNode, Idiom,
+                         LoadExtent, RemainingRow, ResolvedSite, Segment, SegmentMap, Site, Solution, SolvedRow,
+                         TableVar, TruncationFinding, VRange, arch_profile, normalize_target)
 from .core.reader import ByteReader
-from .core.report import comment_line, merge_comment, tag_text
+from .core.report import comment_line, merge_comment, strip_comment, tag_text
 from .core.shapes import candidates, suggest
 from .core.state import STATE_KEY, StateEntry, decode_state, encode_state
 from .core.truncation import check_truncation, plan, value_table
@@ -25,9 +26,9 @@ from .core.validate import CodeCheck, decide, validate
 
 __all__ = [
     "LOGGER_NAME", "READ_CHUNK", "TAG_TYPE", "ApplyItem", "ApplyOptions", "ApplySummary", "Scan", "SiteContext",
-    "SiteRef", "apply_items", "arch_info", "code_check", "find_site", "form_defaults", "function_starts",
-    "load_state", "log", "mirror", "prepare", "read_range", "reader_for", "scan", "segment_map", "show_message",
-    "show_report", "solve", "ui_enabled",
+    "SiteRef", "apply_items", "arch_info", "code_check", "desired_branches", "find_site", "form_defaults",
+    "function_starts", "load_state", "log", "mirror", "prepare", "read_range", "reader_for", "scan", "segment_map",
+    "show_message", "show_report", "solve", "ui_enabled",
 ]
 
 LOGGER_NAME = "Jump Table Solver"
@@ -590,16 +591,46 @@ def current_raw(ctx: SiteContext) -> List[int]:
     return [raw_target(ctx, arch, address) for arch, address, _auto in ctx.current]
 
 
-def kept_raw(ctx: SiteContext) -> List[int]:
-    """Binary Ninja's own targets, which every apply keeps: the current auto targets and those kept earlier."""
+Branch = Tuple[int, Any, int]  # (raw target, architecture, address)
+
+
+def _distinct_branches(ctx: SiteContext, raws: Sequence[int]) -> List[Branch]:
+    """The distinct branches ``raws`` name (by :func:`branch_target`: an even Thumb target and its odd raw form
+    are one branch), each with the first raw form that names it."""
+    seen_raw: Set[int] = set()
+    seen: Set[Tuple[str, int]] = set()
+    found: List[Branch] = []
+    for raw in raws:
+        if raw in seen_raw:
+            continue
+        seen_raw.add(raw)
+        arch, address = branch_target(ctx, raw)
+        key = (_arch_name(arch), address)
+        if key not in seen:
+            seen.add(key)
+            found.append((raw, arch, address))
+    return found
+
+
+def _kept_sources(ctx: SiteContext) -> List[int]:
     kept = [raw_target(ctx, arch, address) for arch, address, auto in ctx.current if auto]
     if ctx.entry is not None:
         kept += list(ctx.entry.auto)
-    return list(dict.fromkeys(kept))
+    return kept
+
+
+def kept_raw(ctx: SiteContext) -> List[int]:
+    """Binary Ninja's own targets, which every apply keeps: the current auto targets and those kept earlier."""
+    return [raw for raw, _arch, _address in _distinct_branches(ctx, _kept_sources(ctx))]
+
+
+def desired_branches(ctx: SiteContext, targets: Sequence[int]) -> List[Branch]:
+    """The branches an apply of ``targets`` writes: :func:`kept_raw`'s first, then those of ``targets``."""
+    return _distinct_branches(ctx, _kept_sources(ctx) + list(targets))
 
 
 def desired_raw(ctx: SiteContext, targets: Sequence[int]) -> List[int]:
-    return list(dict.fromkeys(kept_raw(ctx) + list(targets)))
+    return [raw for raw, _arch, _address in desired_branches(ctx, targets)]
 
 
 def code_addresses(ctx: SiteContext, raws: Sequence[int]) -> List[int]:
@@ -673,18 +704,17 @@ def code_check(bv, ctx: SiteContext, cancelled: Cancelled = None) -> CodeCheck:
     return check
 
 
+def _readers(bv, idiom: Idiom, info: ArchInfo, cancelled: Cancelled) -> List[Optional[ByteReader]]:
+    """The bytes of ``idiom``'s table and value table (``None`` for instruction slots and without a value table)."""
+    return [None if span is None else reader_for(bv, span[0], span[1], info.big_endian, cancelled)
+            for span in (table_extent(idiom), value_extent(idiom))]
+
+
 def solve(bv, ctx: SiteContext, idiom: Idiom, *, max_entries: int, allow_partial: bool,
           cancelled: Cancelled = None) -> Solution:
     """Decode and validate ``idiom`` at the jump of ``ctx`` (raises ParseError for an invalid idiom)."""
     check_idiom(idiom, ctx.info, max_entries)
-    table = None
-    span = table_extent(idiom)
-    if span is not None:
-        table = reader_for(bv, span[0], span[1], ctx.info.big_endian, cancelled)
-    values = None
-    span = value_extent(idiom)
-    if span is not None:
-        values = reader_for(bv, span[0], span[1], ctx.info.big_endian, cancelled)
+    table, values = _readers(bv, idiom, ctx.info, cancelled)
     resolution = evaluate(idiom, table, values, ctx.info, ctx.site.source, should_cancel=cancelled)
     verdicts = validate(resolution, ctx.info, ctx.segments, hull=ctx.hull, other_function_starts=ctx.other_starts,
                         soft_function_starts=ctx.orphans, code_check=code_check(bv, ctx, cancelled),
@@ -766,7 +796,9 @@ def load_state(bv, cancelled: Cancelled = None) -> Dict[Tuple[str, int], StateEn
     size = size if isinstance(size, int) and not isinstance(size, bool) else 8
     state: Dict[Tuple[str, int], StateEntry] = {}
     dropped = 0
-    for entry in entries:
+    for index, entry in enumerate(entries):
+        if index % CANCEL_POLL == 0:
+            _check(cancelled, "cancelled while reading the stored state")
         try:
             check_idiom(entry.idiom, arch_profile(entry.arch, size))
         except ParseError:
@@ -930,14 +962,16 @@ def _analysis_pending(ctx: SiteContext) -> bool:
     return False
 
 
-def solved_row(bv, ctx: SiteContext, *, max_entries: int, cancelled: Cancelled = None) -> SolvedRow:
-    """A jump this plugin solved, checked again against the view's bytes and branches."""
+def solved_row(bv, ctx: SiteContext, *, max_entries: int, allow_partial: bool = False,
+               cancelled: Cancelled = None) -> SolvedRow:
+    """A jump this plugin solved, checked again against the view's bytes and branches (``allow_partial``: the
+    setting it was applied with, so targets that fail validation are left out as they were then)."""
     entry = ctx.entry
     assert entry is not None
     text = format_idiom(entry.idiom)
     try:
-        solution = solve(bv, ctx, entry.idiom, max_entries=max(max_entries, entry.idiom.count), allow_partial=False,
-                         cancelled=cancelled)
+        solution = solve(bv, ctx, entry.idiom, max_entries=max(max_entries, entry.idiom.count),
+                         allow_partial=allow_partial, cancelled=cancelled)
     except ParseError as exc:
         return SolvedRow(ctx.site, text, entry.origin, len(entry.targets), "invalid", str(exc))
     count = len(entry.targets) or len(desired_raw(ctx, solution.apply_targets))
@@ -954,10 +988,10 @@ def solved_row(bv, ctx: SiteContext, *, max_entries: int, cancelled: Cancelled =
     return SolvedRow(ctx.site, text, entry.origin, count, "ok")
 
 
-def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = True, progress: Progress = None,
-         cancelled: Cancelled = None) -> Scan:
+def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = True, allow_partial: bool = False,
+         progress: Progress = None, cancelled: Cancelled = None) -> Scan:
     """Walk every function: solved jumps (stored state), Binary Ninja's resolved jumps (truncation) and, with
-    ``unresolved``, the jumps it could not resolve (with hints)."""
+    ``unresolved``, the jumps it could not resolve (with hints); ``allow_partial``: see :func:`solved_row`."""
     result = Scan()
     state = load_state(bv, cancelled)
     segments = segment_map(bv)
@@ -988,7 +1022,8 @@ def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = T
             seen.add(key)
             ctx = prepare(bv, SiteRef(function, arch, key[1]), state=state, segments=segments, starts=starts)
             if ctx.entry is not None:
-                result.solved.append(solved_row(bv, ctx, max_entries=max_entries, cancelled=cancelled))
+                result.solved.append(solved_row(bv, ctx, max_entries=max_entries, allow_partial=allow_partial,
+                                                cancelled=cancelled))
             elif any(auto for _arch, _address, auto in ctx.current):
                 result.findings.append((check_site(bv, ctx, max_entries=max_entries, cancelled=cancelled), ctx))
         for arch, source in pending:
@@ -998,7 +1033,8 @@ def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = T
             seen.add(key)
             ctx = prepare(bv, SiteRef(function, arch, int(source)), state=state, segments=segments, starts=starts)
             if ctx.entry is not None:
-                result.solved.append(solved_row(bv, ctx, max_entries=max_entries, cancelled=cancelled))
+                result.solved.append(solved_row(bv, ctx, max_entries=max_entries, allow_partial=allow_partial,
+                                                cancelled=cancelled))
             else:
                 result.remaining.append(remaining_row(bv, ctx, max_entries=max_entries, lookup_limit=lookup_limit,
                                                       cancelled=cancelled))
@@ -1074,9 +1110,8 @@ def item_from_finding(bv, ctx: SiteContext, finding: TruncationFinding, cancelle
     """The repair of a repairable finding: the extended idiom, its new targets and every case labeled."""
     if finding.idiom is None:
         raise ValueError("only a repairable finding can be applied")
-    span = table_extent(finding.idiom)
-    table = reader_for(bv, span[0], span[1], ctx.info.big_endian, cancelled) if span is not None else None
-    resolution = evaluate(finding.idiom, table, None, ctx.info, ctx.site.source, should_cancel=cancelled)
+    table, values = _readers(bv, finding.idiom, ctx.info, cancelled)
+    resolution = evaluate(finding.idiom, table, values, ctx.info, ctx.site.source, should_cancel=cancelled)
     return ApplyItem(ctx, finding.idiom, tuple(finding.extra_targets), case_labels(resolution), "repair",
                      tuple(finding.intruders))
 
@@ -1139,16 +1174,9 @@ class _Writer:
         elif self.summary.errors == MAX_LOGGED_ERRORS + 1:
             log("warn", f"more errors follow; only the first {MAX_LOGGED_ERRORS} are logged")
 
-    def branches(self, item: ApplyItem, desired: List[int]) -> None:
+    def branches(self, item: ApplyItem, desired: List[Branch]) -> None:
         ctx = item.ctx
-        pairs = []
-        seen = set()
-        for raw in desired:
-            arch, address = branch_target(ctx, raw)
-            key = (_arch_name(arch), address)
-            if key not in seen:
-                seen.add(key)
-                pairs.append((arch, address))
+        pairs = [(arch, address) for _raw, arch, address in desired]  # already distinct (desired_branches)
         for function in ctx.functions:
             try:
                 function.set_user_indirect_branches(ctx.site.source, pairs, ctx.ref.arch)
@@ -1228,33 +1256,59 @@ class _Writer:
             except Exception as exc:
                 self.error(f"could not remove the data variable at {address:#x}: {exc}")
 
+    def comment(self, ctx: SiteContext, address: int, change: Callable[[str], str]) -> None:
+        """Rewrite the comment at ``address`` with ``change`` where it is held: a function of the jump containing
+        it, else another function that does, else the jump's function when near it, else the view."""
+        low, high = ctx.hull
+        try:
+            holders = list(self.bv.get_functions_containing(address) or [])
+        except Exception:
+            holders = []
+        owner = next((f for f in holders if f in ctx.functions), holders[0] if holders else None)
+        if owner is None and low - DEFAULT_SLACK <= address <= high + DEFAULT_SLACK:
+            owner = ctx.ref.function
+        try:
+            target = owner if owner is not None else self.bv
+            existing = target.get_comment_at(address) or ""
+            updated = change(existing)
+            if updated != existing:
+                target.set_comment_at(address, updated)
+                self.summary.comments += 1
+        except Exception as exc:
+            self.error(f"could not comment {address:#x}: {exc}")
+
     def comments(self, item: ApplyItem) -> None:
+        """Label each target with its cases; take this plugin's line for the jump off every target of the earlier
+        idiom that the new one does not label (other lines are kept)."""
         ctx = item.ctx
         source = ctx.site.source
-        low, high = ctx.hull
+        labeled: Set[int] = set()
         for index, (raw, label) in enumerate(item.labels):
             if index % 256 == 0:
                 self.check()
             address = normalize_target(ctx.info, raw)[0]
-            line = comment_line(label, source)
-            try:
-                holders = list(self.bv.get_functions_containing(address) or [])
-            except Exception:
-                holders = []
-            owner = next((f for f in holders if f in ctx.functions), holders[0] if holders else None)
-            if owner is None and low - DEFAULT_SLACK <= address <= high + DEFAULT_SLACK:
-                owner = ctx.ref.function
-            try:
-                target = owner if owner is not None else self.bv
-                existing = target.get_comment_at(address) or ""
-                merged = merge_comment(existing, line, source)
-                if merged != existing:
-                    target.set_comment_at(address, merged)
-                    self.summary.comments += 1
-            except Exception as exc:
-                self.error(f"could not comment {address:#x}: {exc}")
+            labeled.add(address)
+            self.comment(ctx, address, partial(merge_comment, line=comment_line(label, source), source=source))
+        if ctx.entry is None:
+            return
+        earlier = ctx.entry.targets or self.earlier_targets(ctx, ctx.entry.idiom)
+        stale = [a for a in dict.fromkeys(normalize_target(ctx.info, raw)[0] for raw in earlier) if a not in labeled]
+        for index, address in enumerate(stale):
+            if index % 256 == 0:
+                self.check()
+            self.comment(ctx, address, partial(strip_comment, source=source))
 
-    def tag(self, item: ApplyItem, count: int) -> None:
+    def earlier_targets(self, ctx: SiteContext, idiom: Idiom) -> Tuple[int, ...]:
+        """The earlier idiom's targets decoded again (its stored list was left out for size)."""
+        try:
+            table, values = _readers(self.bv, idiom, ctx.info, self.cancelled)
+            return evaluate(idiom, table, values, ctx.info, ctx.site.source, should_cancel=self.cancelled).targets
+        except ParseError as exc:
+            self.error(f"could not decode the earlier idiom of {ctx.site.source:#x}: {exc}")
+            return ()
+
+    def tag(self, item: ApplyItem, count: int, *, replace: bool = False) -> None:
+        """Tag the jump; ``replace`` first removes this plugin's earlier tag there (it names the earlier idiom)."""
         if self.tag_ready is None:
             try:
                 if self.bv.get_tag_type(TAG_TYPE) is None:
@@ -1268,6 +1322,11 @@ class _Writer:
         ctx = item.ctx
         text = tag_text(count, format_idiom(item.idiom))
         for function in ctx.functions:
+            if replace:
+                try:
+                    function.remove_user_address_tags_of_type(ctx.site.source, TAG_TYPE, ctx.ref.arch)
+                except Exception as exc:
+                    self.error(f"could not remove the earlier tag of {ctx.site.source:#x}: {exc}")
             try:
                 function.add_tag(TAG_TYPE, text, ctx.site.source, False, ctx.ref.arch)
             except Exception as exc:
@@ -1275,16 +1334,12 @@ class _Writer:
         self.summary.tags += 1
 
 
-def _up_to_date(item: ApplyItem, desired: List[int]) -> bool:
+def _up_to_date(item: ApplyItem, desired: List[Branch]) -> bool:
     ctx = item.ctx
     if ctx.entry is None or ctx.entry.idiom != item.idiom:
         return False
     now = {(_arch_name(arch), address) for arch, address, _auto in ctx.current}
-    want = set()
-    for raw in desired:
-        arch, address = branch_target(ctx, raw)
-        want.add((_arch_name(arch), address))
-    return now == want
+    return now == {(_arch_name(arch), address) for _raw, arch, address in desired}
 
 
 def apply_items(bv, items: Sequence[ApplyItem], options: Optional[ApplyOptions] = None, *,
@@ -1297,14 +1352,15 @@ def apply_items(bv, items: Sequence[ApplyItem], options: Optional[ApplyOptions] 
     step as far as Binary Ninja's undo goes: automatically discovered data
     variables removed inside a table (only when tables are typed) are not
     user actions and stay removed.  When the stored state would exceed its
-    size limit it is not updated (the view's changes are still made).
+    size limit it is not updated (the view's changes are still made).  A
+    re-applied idiom replaces the jump's tag and this plugin's case lines.
     ``update_analysis`` runs after the step.
     """
     options = options or ApplyOptions()
     summary = ApplySummary()
     work = []
     for item in items:
-        desired = desired_raw(item.ctx, item.targets)
+        desired = desired_branches(item.ctx, item.targets)
         if _up_to_date(item, desired):
             summary.unchanged += 1
         else:
@@ -1312,7 +1368,14 @@ def apply_items(bv, items: Sequence[ApplyItem], options: Optional[ApplyOptions] 
     if not work:
         return summary
     writer = _Writer(bv, summary, options, cancelled)
-    state = load_state(bv)
+    if progress is not None:
+        progress("reading the stored idioms")
+    try:
+        state = load_state(bv, cancelled)
+    except AnalysisCancelled:  # before the undo step: nothing was changed
+        summary.cancelled = True
+        log("warn", "cancelled before anything was changed")
+        return summary
     start = int(getattr(bv, "start", 0))
     undo = _UndoState()
     try:
@@ -1329,15 +1392,21 @@ def apply_items(bv, items: Sequence[ApplyItem], options: Optional[ApplyOptions] 
                     writer.tables(item)
                 if options.case_comments:
                     writer.comments(item)
-                if options.tag_sites and ctx.entry is None:
-                    writer.tag(item, len(desired))
+                if options.tag_sites:
+                    if ctx.entry is None:
+                        writer.tag(item, len(desired))
+                    elif ctx.entry.idiom != item.idiom or len(ctx.entry.targets) != len(desired):
+                        writer.tag(item, len(desired), replace=True)
+                raws = tuple(raw for raw, _arch, _address in desired)
+                sources = set(_kept_sources(ctx))
+                kept = tuple(raw for raw in raws if raw in sources)  # kept_raw(ctx), without asking again
                 state[ctx.key] = StateEntry(ctx.info.name, (ctx.site.source - start) & U64, item.idiom, item.origin,
-                                            tuple(desired), tuple(kept_raw(ctx)))
+                                            raws, kept)
                 summary.jumps += 1
             writer.check()
             try:
                 text = encode_state(state.values(), start)
-            except LimitError as exc:
+            except ParseError as exc:  # LimitError, or an entry the reader would refuse
                 summary.stored = False
                 summary.notes.append(f"the applied idioms were not stored in the view ({exc})")
                 log("warn", f"the applied idioms were not stored in the view ({exc}); the view's changes are made")

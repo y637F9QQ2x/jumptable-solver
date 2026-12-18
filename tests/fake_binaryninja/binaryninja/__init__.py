@@ -962,6 +962,18 @@ class Function:
         self.tags.append((found.name, data, addr, auto, (arch or self.arch).name))
         self._view.mutations.append(("tag", addr))
 
+    def remove_user_address_tags_of_type(self, addr: int, tag_type: str, arch=None):
+        """Removes every user address tag of the type named ``tag_type`` at ``addr`` (nothing without that type)."""
+        self._maybe_fail("remove_user_address_tags_of_type")
+        found = self._view.get_tag_type(tag_type)
+        if found is None:
+            return
+        name = (arch or self.arch).name
+        kept = [t for t in self.tags if not (t[0] == found.name and t[2] == addr and not t[3] and t[4] == name)]
+        if len(kept) != len(self.tags):
+            self.tags = kept
+            self._view.mutations.append(("untag", addr))
+
     def get_comment_at(self, addr: int) -> str:
         return self.comments.get(addr, "")
 

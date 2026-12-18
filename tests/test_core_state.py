@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
 
+from jumptable_solver.core import state
 from jumptable_solver.core.errors import LimitError, ParseError
-from jumptable_solver.core.idiom import parse_idiom
+from jumptable_solver.core.idiom import format_idiom, parse_idiom
 from jumptable_solver.core.model import MAX_SITES
 from jumptable_solver.core.state import FORMAT, STATE_KEY, VERSION, StateEntry, decode_state, encode_state, site_key
 
@@ -141,3 +143,90 @@ def test_the_state_written_stays_under_the_limit():
     huge = [entry(offset=i, targets=tuple(range(0x10000000, 0x10000000 + 65537))) for i in range(15)]
     text = encode_state(huge, 0)
     assert len(text) <= 8 * 1024 * 1024 and len(decode_state(text)) == 15
+
+
+def _one_shot(entries, start, with_targets=True) -> str:
+    """The text one json.dumps of the whole state gives (what encode_state wrote before it dumped site by site)."""
+    sites = {site_key(e.arch, e.offset): {"idiom": format_idiom(e.idiom), "origin": e.origin,
+                                          "targets": list(e.targets) if with_targets else [], "auto": list(e.auto)}
+             for e in entries}
+    return json.dumps({"format": FORMAT, "version": VERSION, "start": start, "sites": sites}, sort_keys=True,
+                      separators=(",", ":"))
+
+
+def test_the_text_is_the_same_as_one_dump_of_the_whole_state():
+    states = [
+        [],
+        [entry()],
+        [entry(offset=0x20), entry(arch="thumb2", offset=0x10, origin="repair", targets=(), auto=()),
+         entry(arch="\u00e9arm\u2603", offset=0xFFFFFFFFFFFFFFFF), entry(arch="a@b", offset=0)],
+        [entry(offset=i, targets=tuple(range(i)), auto=(i,)) for i in range(40, 0, -1)],
+        [entry(offset=1), entry(offset=1, origin="repair")],  # the same site twice: the last one is stored
+    ]
+    for entries in states:
+        for start in (0, 0x400000, (1 << 64) - 1):
+            text = encode_state(entries, start)
+            assert text == _one_shot(entries, start)
+            assert set(decode_state(text, start=start)) == set({site_key(e.arch, e.offset): e for e in entries}.values())
+    big = [entry(offset=i, targets=tuple(range(0x401000, 0x401000 + 500))) for i in range(10)]
+    compact = encode_state(big, 0, limit=len(_one_shot(big, 0)) - 1)
+    assert compact == _one_shot(big, 0, with_targets=False)
+
+
+def test_every_stored_text_decodes_even_with_target_lists_over_the_readers_cap():
+    over = tuple(range(0x500000, 0x500000 + 65538))  # one more than the reader takes
+    entries = [entry(offset=0x10, targets=over, auto=(1, 2)), entry(offset=0x20, targets=(0x401000,), auto=())]
+    text = encode_state(entries, 0x400000)
+    first, second = sorted(decode_state(text, start=0x400000), key=lambda e: e.offset)
+    assert (first.offset, first.targets, first.auto) == (0x10, (), (1, 2))
+    assert (second.offset, second.targets) == (0x20, (0x401000,))
+    exact = encode_state([entry(targets=over[:65537])], 0)
+    assert len(decode_state(exact)[0].targets) == 65537  # at the cap: kept
+    odd = encode_state([entry(targets=(0x401000, -1)), entry(offset=1, targets=(True,))], 0)
+    assert [e.targets for e in decode_state(odd)] == [(), ()]  # values the reader refuses: the list is left out
+
+
+def test_entries_the_reader_would_refuse_are_not_stored(monkeypatch):
+    with pytest.raises(LimitError, match="65537"):
+        encode_state([entry(auto=tuple(range(65538)))], 0)
+    assert len(decode_state(encode_state([entry(auto=tuple(range(65537)))], 0))[0].auto) == 65537
+    for bad in (entry(arch=""), entry(arch="x" * 65), entry(arch=None), entry(offset=-1), entry(offset=1 << 64),
+                entry(origin="magic"), entry(auto=(-1,)), entry(auto=(1 << 64,)), entry(auto=(False,)),
+                entry(idiom=dataclasses.replace(IDIOM, count=0))):
+        with pytest.raises(ParseError):
+            encode_state([entry(offset=5), bad], 0)
+    assert len(encode_state([entry(arch="x" * 64)], 0)) > 0
+    with pytest.raises(TypeError):
+        encode_state(["not an entry"], 0)
+    for start in (-1, 1 << 64, "0", True):
+        with pytest.raises(ValueError):
+            encode_state([entry()], start)
+    # A limit over what the reader takes is capped at it: the reader's own limit, made small here.
+    compact = _one_shot([entry()], 0, with_targets=False)
+    monkeypatch.setattr(state, "MAX_STATE_TEXT", len(compact))
+    assert encode_state([entry()], 0, limit=1 << 30) == compact
+
+
+def test_the_targets_are_dropped_without_dumping_the_whole_state(monkeypatch):
+    # Fifty sites whose target lists make the full state about 5 times the limit: the text without them is stored,
+    # and the targets are dumped one site at a time, only until they pass the limit.
+    big = [entry(offset=i, targets=tuple(range(0x10000000 + i, 0x10000000 + i + 400))) for i in range(50)]
+    full = _one_shot(big, 0)
+    limit = len(full) // 5
+    piece = max(len(json.dumps(e.targets)) for e in big) + 200  # one site's text, with room for its other fields
+    dumps = []
+    real = json.dumps
+
+    def recording(obj, *args, **kwargs):
+        text = real(obj, *args, **kwargs)
+        dumps.append((len(text), isinstance(obj, dict) and bool(obj.get("targets"))))
+        return text
+
+    monkeypatch.setattr(json, "dumps", recording)
+    text = encode_state(big, 0, limit=limit)
+    monkeypatch.undo()
+    assert text == _one_shot(big, 0, with_targets=False) and len(text) <= limit
+    assert all(e.targets == () for e in decode_state(text))
+    assert max(size for size, _targets in dumps) <= piece < limit
+    assert sum(size for size, targets in dumps if targets) <= limit + piece  # stopped once past the limit
+    assert len(full) > 4 * limit

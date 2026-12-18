@@ -11,7 +11,7 @@ from jumptable_solver.core.model import ExprNode, ResolvedSite, Segment, Segment
 from jumptable_solver.core.reader import ByteReader
 from jumptable_solver.core.truncation import check_truncation, plan, value_table
 
-from tables import X64, pack
+from tables import AARCH64, X64, pack
 
 TABLE = 0x402000
 SEGMENTS = SegmentMap.build([Segment(0x401000, 0x402000, executable=True), Segment(0x402000, 0x403000)])
@@ -225,6 +225,26 @@ def test_adjacent_tables_are_never_repaired_into_each_other():
     outside = check_truncation(site(5, next_data_var=TABLE + 20, foreign_vars=(TABLE + 0x1000,)),
                                reader(targets(12)), X64, SEGMENTS)
     assert outside.status == "repairable"  # an object outside the bound does not matter
+
+
+def test_a_guarded_byte_table_followed_by_other_bytes_is_complete():
+    # AArch64 ldrb [x9, x8] (the index added unscaled) with x8 guarded to 0..7 at the use and masked to 0..15 at
+    # its definition: Binary Ninja's 8 targets are the whole table, and the 8 bytes after it (which would decode to
+    # plausible code) are not entries.
+    base, table = 0x10400, 0x11000
+    index = ExprNode("var", 8, None, (ExprNode("other", 8, None, (), VRange(0, 15)),), VRange(0, 7))
+    load = ExprNode("load", 1, None, (ExprNode("add", 8, None, (const(table), index)),))
+    tree = ExprNode("jump", 0, None, (ExprNode("add", 8, None, (
+        ExprNode("var", 8, None, (const(base),)),
+        ExprNode("lsl", 8, None, (ExprNode("sx", 8, None, (load,)), ExprNode("const", 1, 2))))),))
+    entries = bytes(range(1, 9)) + bytes(range(0x30, 0x38))
+    known = frozenset(base + 4 * value for value in entries[:8])
+    segments = SegmentMap.build([Segment(0x10000, 0x11000, executable=True), Segment(0x11000, 0x12000)])
+    resolved = ResolvedSite(Site("aarch64", 0x10300, 0x10000), known, tree, hull=(0x10000, 0x10FFF),
+                            image_base=0x10000)
+    assert plan(tree, AARCH64).count == 8
+    finding = check_truncation(resolved, ByteReader(entries, table), AARCH64, segments)
+    assert finding.status == "complete" and finding.extra_targets == () and finding.extent_count == 8
 
 
 def test_new_targets_must_be_code_for_a_repair():

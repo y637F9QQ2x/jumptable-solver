@@ -360,6 +360,21 @@ def test_scripting_triage_and_repair():
     assert [row.verdict for row in plugin.triage(fixture.view).solved] == ["ok"]
 
 
+def test_solved_jumps_are_checked_with_the_apply_valid_targets_only_setting():
+    set_setting("allowPartial", True)
+    fixture = pic_view()
+    result = plugin.solve(fixture.view, 0x401050, PIC_IDIOM.replace("0x401400", "0x500000"))  # unmapped default
+    assert result.applied and 0x500000 not in result.targets and len(result.targets) == 8
+    assert [row.verdict for row in plugin.triage(fixture.view).solved] == ["ok"]
+    assert [row.verdict for row in plugin.repair(fixture.view, apply=False).triage.solved] == ["ok"]
+    task = plugin.report_command(fixture.view)
+    assert [row.verdict for row in task.triage.solved] == ["ok"]
+    assert "| `0x401050` | manual | 8 | ok |" in bn.REPORTS[-1][2]
+    set_setting("allowPartial", False)
+    (row,) = plugin.triage(fixture.view).solved
+    assert row.verdict == "invalid" and "Apply valid targets only" in row.note
+
+
 def test_stored_idioms_parse_back():
     fixture = pic_view()
     plugin.solve(fixture.view, 0x401050, PIC_IDIOM)

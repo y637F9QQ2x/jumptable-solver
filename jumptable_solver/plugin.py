@@ -345,7 +345,8 @@ class ScanTask(_Task):
     def _scan(self) -> Triage:
         limit = lookup_limit(self.bv)
         self.scan = adapter.scan(self.bv, max_entries=self.options.max_entries, lookup_limit=limit,
-                                 unresolved=self.unresolved, progress=self._progress, cancelled=self._cancelled)
+                                 unresolved=self.unresolved, allow_partial=self.options.allow_partial,
+                                 progress=self._progress, cancelled=self._cancelled)
         self.triage = build_triage(self.scan.solved, [f for f, _ctx in self.scan.findings], self.scan.remaining,
                                    lookup_limit=limit)
         return self.triage
@@ -642,7 +643,8 @@ def triage(bv) -> Triage:
     """Scan the view and return the triage the Show Report command shows (synchronous, no changes)."""
     options = Options.from_settings(bv)
     limit = lookup_limit(bv)
-    scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit)
+    scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit,
+                           allow_partial=options.allow_partial)
     return build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit)
 
 
@@ -650,7 +652,8 @@ def repair(bv, apply: bool = True) -> RepairResult:
     """Find the tables Binary Ninja cut short and, with ``apply``, extend them all in one undo step."""
     options = Options.from_settings(bv)
     limit = lookup_limit(bv)
-    scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit, unresolved=False)
+    scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit, unresolved=False,
+                           allow_partial=options.allow_partial)
     result = build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit)
     repairable = [(f, ctx) for f, ctx in scanned.findings if f.status == "repairable"]
     if not apply or not repairable:

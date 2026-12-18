@@ -21,7 +21,7 @@ from jumptable_solver.core.model import (CANCEL_POLL, MAX_CANDIDATES, MAX_CONSTA
                                          SegmentMap, Site, TableVar, VRange)
 from jumptable_solver.core.reader import READ_SIZES, ByteReader
 from jumptable_solver.core.shapes import candidates, fit, suggest
-from jumptable_solver.core.state import StateEntry, decode_state, encode_state
+from jumptable_solver.core.state import StateEntry, decode_state, encode_state, site_key
 from jumptable_solver.core.truncation import check_truncation, plan
 
 from tables import AARCH64, ARM, FIXTURES, THUMB, X64, X86, pack
@@ -543,6 +543,54 @@ def test_crafted_worst_cases_stay_within_the_case_budget():
     with case():
         resolution = evaluate(widest, same, ByteReader(bytes(MAX_ENTRIES), CRAFTED), X64, None)
     assert len(resolution.cases) == MAX_ENTRIES and resolution.targets == (CRAFTED + OFFSET,)
+
+
+def _pick(rng: random.Random, good, bad):
+    """Mostly a value the reader takes, one time in ten one it refuses."""
+    return rng.choice(bad) if rng.random() < 0.1 else rng.choice(good)
+
+
+def _stored_targets(rng: random.Random, big: float) -> tuple:
+    """A target list: short and plausible, or (with probability ``big``) about as long as the reader's cap, or
+    with values the reader refuses."""
+    roll = rng.random()
+    if roll < big:
+        return tuple(range(rng.choice((65536, 65537, 65538, 70000))))
+    if roll < big + 0.05:
+        return tuple(rng.choice((-1, 1 << 64, True, 0, (1 << 64) - 1)) for _ in range(rng.randrange(1, 4)))
+    return tuple(rng.randrange(1 << 64) for _ in range(rng.randrange(0, 12)))
+
+
+def test_fuzz_every_state_encode_accepts_decodes():
+    """decode_state(encode_state(entries, start), start=start) never raises for entries encode_state accepts, and
+    gives back every site; a target list is either kept whole or left out (it is only informational)."""
+    rng = random.Random(SEEDS[2] + 11)
+    stored = with_lists = 0
+    for _ in range(2000):
+        with case():
+            entries = []
+            for _site in range(rng.randrange(0, 4)):
+                arch = _pick(rng, ("x86_64", "thumb2", "a", "a@b", "\u00e9\u2603", "x" * 64), ("", "x" * 65, None))
+                offset = _pick(rng, (0, 0x1050, (1 << 64) - 1, rng.randrange(1 << 48)), (-1, 1 << 64, "0x10"))
+                origin = _pick(rng, ("manual", "repair"), ("magic", None))
+                entries.append(StateEntry(arch, offset, _random_idiom(rng, rng.randrange(1 << 32)), origin,
+                                          _stored_targets(rng, 0.02), _stored_targets(rng, 0.01)))
+            start = rng.choice((0, 0x400000, (1 << 64) - 1, rng.randrange(1 << 64)))
+            limit = rng.choice((8 * 1024 * 1024, 4096, 400))
+            try:
+                text = encode_state(entries, start, limit=limit)
+            except (ValueError, TypeError):  # ParseError and LimitError are ValueErrors
+                continue
+            stored += 1
+            decoded = decode_state(text, start=start)  # must not raise
+            expected = {site_key(e.arch, e.offset): e for e in entries}
+            assert len(text) <= limit and len(decoded) == len(expected)
+            for got in decoded:
+                want = expected[site_key(got.arch, got.offset)]
+                assert (got.idiom, got.origin, got.auto) == (want.idiom, want.origin, want.auto)
+                assert got.targets in ((), want.targets)
+                with_lists += bool(got.targets)
+    assert stored > 500 and with_lists > 100
 
 
 def test_the_module_stays_within_its_time_budget():

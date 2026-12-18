@@ -142,13 +142,19 @@ def _constant(node: ExprNode, mask: int) -> Optional[int]:
 
 
 def _addends(node: ExprNode) -> List[ExprNode]:
-    """The terms of a (nested) sum, through extensions and variables; ``[]`` when there are too many."""
+    """The terms of a (nested) sum, through extensions and variables; ``[]`` when there are too many.
+
+    A term is kept as it is used in the sum (not what it is defined as), so
+    the value set at the use, where the guard constrains a variable, stays
+    in sight of :func:`_index_chain`; only nested sums are looked through.
+    """
     terms: List[ExprNode] = []
     pending = [node]
     while pending:
-        current = _peel(pending.pop())[-1]
-        if current.op == "add":
-            pending.extend(reversed(current.children))
+        current = pending.pop()
+        inner = _peel(current)[-1]
+        if inner.op == "add":
+            pending.extend(reversed(inner.children))
         else:
             terms.append(current)
         if len(terms) + len(pending) > _MAX_ADDENDS:
@@ -196,6 +202,10 @@ def _from_index(address: ExprNode, size: int, mask: int, limit: int) -> Optional
     variable); its definition may carry a wider range from its bit width or
     a mask (``zx`` of a byte: 0 to 255).  The narrowest range never extends a
     table past what the guard allows.
+
+    The first index is in units of the index variable (the deepest node of
+    the chain), also when the winning range is that of a scaled node (the
+    ``lsl`` of a guarded index, whose range is a byte offset).
     """
     terms = _addends(address)
     if not terms:
@@ -210,8 +220,10 @@ def _from_index(address: ExprNode, size: int, mask: int, limit: int) -> Optional
             base += value
     if len(variable) != 1:
         return None
+    chain = _index_chain(variable[0], mask)
+    scale = chain[-1][1]  # the multiplier of the index variable itself: term == index * scale
     best: Optional[LoadExtent] = None
-    for node, multiplier in _index_chain(variable[0], mask):
+    for node, multiplier in chain:
         vrange = node.vrange
         if not _usable(vrange):
             continue
@@ -220,8 +232,9 @@ def _from_index(address: ExprNode, size: int, mask: int, limit: int) -> Optional
         if stride < size or stride > MAX_STRIDE or not 2 <= count <= limit:
             continue
         if best is None or count < best.count:
-            table = (base + multiplier * vrange.start) & mask
-            best = LoadExtent(table, size, count, vrange.start, "index", 0 if stride == size else stride)
+            offset = multiplier * vrange.start
+            first = offset // scale if offset % scale == 0 else 0
+            best = LoadExtent((base + offset) & mask, size, count, first, "index", 0 if stride == size else stride)
     return best
 
 

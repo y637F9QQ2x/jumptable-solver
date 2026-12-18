@@ -4,9 +4,10 @@ import pytest
 
 from jumptable_solver.core import shapes
 from jumptable_solver.core.errors import AnalysisCancelled, LimitError
+from jumptable_solver.core.expr import load_extents
 from jumptable_solver.core.idiom import format_idiom
-from jumptable_solver.core.model import (CANCEL_POLL, MAX_CANDIDATES, MAX_ENTRIES, MAX_SHAPE_DECODES, Idiom,
-                                         LoadExtent, Segment, SegmentMap)
+from jumptable_solver.core.model import (CANCEL_POLL, MAX_CANDIDATES, MAX_ENTRIES, MAX_SHAPE_DECODES, ExprNode,
+                                         Idiom, LoadExtent, Segment, SegmentMap, VRange)
 from jumptable_solver.core.reader import ByteReader
 from jumptable_solver.core.shapes import candidates, fit, suggest, with_count
 
@@ -130,6 +131,17 @@ def test_candidates_start_at_the_first_index_of_the_bound():
     assert {c.first_case for c in negative} == {-2}
     huge = candidates(LoadExtent(0x402000, 4, 5, first_index=1 << 63), X64)  # not a case value: entry 0 is case 0
     assert {c.first_case for c in huge} == {0}
+
+
+def test_candidates_from_a_scaled_bound_start_at_the_guarded_case():
+    # The bound of [0x402000 + (zx(x) << 2)] with x guarded to 3..9 and the shift ranged 12..36 (bytes).
+    scaled = ExprNode("lsl", 8, None, (ExprNode("zx", 8, None, (ExprNode("var", 8, None, (), VRange(3, 9)),)),
+                                       ExprNode("const", 1, 2)), VRange(12, 36, 4))
+    tree = ExprNode("jump", 0, None, (ExprNode("load", 4, None, (ExprNode("add", 8, None, (
+        ExprNode("const", 8, 0x402000), scaled)),)),))
+    (extent,) = load_extents(tree, X64)
+    found = candidates(extent, X64)
+    assert found and {c.first_case for c in found} == {3} and {c.table for c in found} == {0x40200C}
 
 
 def test_word_offsets_are_also_tried_in_instruction_units():

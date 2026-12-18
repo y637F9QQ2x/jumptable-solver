@@ -6,7 +6,7 @@ from jumptable_solver.core.errors import LimitError, ParseError
 from jumptable_solver.core.expr import ARITY, check_tree, constants, load_extents, loads
 from jumptable_solver.core.model import MAX_EXPR_DEPTH, MAX_EXPR_NODES, ExprNode, LoadExtent, VRange
 
-from tables import AARCH64, X64, X86
+from tables import AARCH64, THUMB, X64, X86
 
 
 def const(value: int, size: int = 8) -> ExprNode:
@@ -190,6 +190,48 @@ def test_a_definition_site_width_range_never_widens_the_table():
         assert (extent.table, extent.count) == (0x402000, 8)
     masked = node("var", node("var", vrange=VRange(0, 15)), vrange=VRange(0, 7))
     assert load_extents(rel32(0x402000, masked), X64)[0].count == 8
+
+
+def test_the_guard_on_an_unscaled_index_bounds_a_byte_table():
+    # Thumb tbb [pc, r0] or AArch64 ldrb [x9, x8]: the index is added unscaled. Its use carries the guard (0 to 7),
+    # its definition a wider range (a 4-bit mask: 0 to 15); the guard must win, as it does through a shift.
+    index = node("var", node("other", vrange=VRange(0, 15)), vrange=VRange(0, 7))
+    tree = node("jump", node("load", node("add", const(0x8104, 4), index, size=4), size=1), size=0)
+    assert load_extents(tree, THUMB) == (LoadExtent(0x8104, 1, 8, 0, "index", 0),)
+    # A zero-extended byte: the definition says 0 to 255, the guarded use 0 to 7.
+    byte = node("zx", node("var", node("var", vrange=VRange(0, 0xFF)), vrange=VRange(0, 7)))
+    tree = node("jump", node("load", node("add", const(0x11000), byte), size=1))
+    (extent,) = load_extents(tree, AARCH64)
+    assert (extent.table, extent.count, extent.first_index) == (0x11000, 8, 0)
+    # The same with the constant base behind an SSA variable and the operands swapped.
+    swapped = node("add", byte, node("var", const(0x11000)))
+    assert load_extents(node("jump", node("load", swapped, size=1)), AARCH64)[0].count == 8
+    # A wider guard than the definition still gives the definition's (narrower) range.
+    loose = node("var", node("other", vrange=VRange(0, 3)), vrange=VRange(0, 0xFF))
+    tree = node("jump", node("load", node("add", const(0x8104, 4), loose, size=4), size=1), size=0)
+    assert load_extents(tree, THUMB)[0].count == 4
+
+
+def test_the_first_index_of_a_scaled_range_is_in_index_units():
+    # Binary Ninja gives the shift itself a range in bytes (12 to 36, step 4) that ties with the index's (3 to 9):
+    # the table and count are the same either way, and the first index is the index's 3, not the byte offset 12.
+    scaled = node("lsl", node("zx", node("var", vrange=VRange(3, 9))), const(2, 1), vrange=VRange(12, 36, 4))
+    tree = node("jump", node("load", node("add", const(0x402000), scaled), size=4))
+    (extent,) = load_extents(tree, X64)
+    assert (extent.table, extent.count, extent.first_index) == (0x40200C, 7, 3)
+    # Only the scaled node has a range: its byte offset is still converted to the index's units.
+    alone = node("mul", node("var"), const(8), vrange=VRange(-16, 24, 8))
+    (extent,) = load_extents(node("jump", node("load", node("add", const(0x402100), alone), size=8)), X64)
+    assert (extent.table, extent.count, extent.first_index) == (0x4020F0, 6, -2)
+    # A byte offset that is not a whole number of entries has no index to give: case 0 is entry 0.
+    odd = node("lsl", node("var"), const(2, 1), vrange=VRange(2, 30, 4))
+    (extent,) = load_extents(node("jump", node("load", node("add", const(0x402000), odd), size=4)), X64)
+    assert (extent.table, extent.count, extent.first_index) == (0x402002, 8, 0)
+    # An unscaled index keeps its own start.
+    plain = node("var", node("other", vrange=VRange(0, 15)), vrange=VRange(5, 9))
+    (extent,) = load_extents(node("jump", node("load", node("add", const(0x8104, 4), plain, size=4), size=1),
+                                  size=0), THUMB)
+    assert (extent.table, extent.count, extent.first_index) == (0x8109, 5, 5)
 
 
 def _chain(length: int) -> ExprNode:
