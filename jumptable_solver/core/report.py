@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from .idiom import format_idiom
-from .model import (MAX_REPORT_ROWS, LoadExtent, RemainingRow, Site, Solution, SolvedRow, TargetVerdict, Triage,
-                    TruncationFinding)
+from .model import (MAX_REPORT_ROWS, MAX_SITES, LoadExtent, RemainingRow, Site, Solution, SolvedRow, TargetVerdict,
+                    Triage, TruncationFinding)
 
 __all__ = ["COMMENT_PREFIX", "MAX_COMMENT", "WRITABLE_SETTING", "LOOKUP_SETTING", "comment_line", "markdown_report",
            "md_escape", "merge_comment", "plain", "plaintext_report", "preview_markdown", "preview_plaintext",
@@ -176,13 +176,14 @@ def preview_plaintext(title: str, solution: Solution, *, current: Sequence[int],
 
 
 def triage(solved: Sequence[SolvedRow], findings: Sequence[TruncationFinding], remaining: Sequence[RemainingRow],
-           *, lookup_limit: int = 4095, ignored_state: int = 0) -> Triage:
+           *, lookup_limit: int = 4095, ignored_state: int = 0, sites_truncated: bool = False) -> Triage:
     """Sort the findings of a scan into the report's sections (``ignored_state``: stored sites that could not be
-    read)."""
+    read; ``sites_truncated``: the scan stopped at :data:`~.model.MAX_SITES` jumps)."""
     by_status = {status: [f for f in findings if f.status == status]
                  for status in ("repairable", "rejected", "unchecked", "complete")}
     return Triage(tuple(solved), tuple(by_status["repairable"]), tuple(by_status["rejected"]), tuple(remaining),
-                  tuple(by_status["unchecked"]), len(by_status["complete"]), lookup_limit, ignored_state)
+                  tuple(by_status["unchecked"]), len(by_status["complete"]), lookup_limit, ignored_state,
+                  bool(sites_truncated))
 
 
 def _repair_details(row: TruncationFinding) -> Tuple[str, List[str], str]:
@@ -219,10 +220,20 @@ def _remaining_notes(row: RemainingRow, lookup_limit: int) -> List[str]:
 
 
 def _totals(result: Triage) -> List[Tuple[str, int]]:
-    return [("Solved by this plugin", len(result.solved)), ("Repairable (cut short)", len(result.repairable)),
-            ("Rejected", len(result.rejected)), ("Remaining unresolved", len(result.remaining)),
-            ("Unchecked", len(result.unchecked)), ("Complete", result.complete)] + \
+    counts = [("Solved by this plugin", len(result.solved)), ("Repairable (cut short)", len(result.repairable)),
+              ("Rejected", len(result.rejected)), ("Remaining unresolved", len(result.remaining)),
+              ("Unchecked", len(result.unchecked)), ("Complete", result.complete)]
+    if result.sites_truncated:
+        counts = [(f"{name} (at least)", count) for name, count in counts]
+    return counts + \
         ([("Stored idioms that could not be read (at least)", result.ignored_state)] if result.ignored_state else [])
+
+
+def _truncated_warning(result: Triage) -> List[str]:
+    if not result.sites_truncated:
+        return []
+    return [f"Warning: the scan stopped after {MAX_SITES} indirect jumps; the rest were not checked, so every "
+            "count is a lower bound."]
 
 
 def markdown_report(title: str, file_name: str, result: Triage, applied: Sequence[Tuple[str, str]] = ()) -> str:
@@ -231,6 +242,7 @@ def markdown_report(title: str, file_name: str, result: Triage, applied: Sequenc
     lines = [f"# {md_escape(title)}", "", f"Jump tables of {md_escape(file_name)}.", "", "| Jumps | Count |",
              "|---|---|"]
     lines += [f"| {name} | {count} |" for name, count in _totals(result)]
+    lines += [line for text in _truncated_warning(result) for line in ("", f"**{text}**")]
     if applied:
         lines += ["", "## Changes to the view", "", "| Change | Count |", "|---|---|"]
         lines += [f"| {md_escape(name)} | {md_escape(value)} |" for name, value in applied]
@@ -307,6 +319,7 @@ def markdown_report(title: str, file_name: str, result: Triage, applied: Sequenc
 def plaintext_report(title: str, file_name: str, result: Triage, applied: Sequence[Tuple[str, str]] = ()) -> str:
     lines = [title, f"Jump tables of {plain(file_name, 256)}"]
     lines += [f"{name}: {count}" for name, count in _totals(result)]
+    lines += _truncated_warning(result)
     lines += [f"Changed: {name}: {value}" for name, value in applied]
     rows, more = _cap(result.solved)
     lines += [f"Solved {row.site.source:#x} ({row.origin}, {row.targets} targets, {row.verdict}"

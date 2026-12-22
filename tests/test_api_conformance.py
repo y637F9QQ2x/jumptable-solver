@@ -72,6 +72,7 @@ CLASS_METHODS = {
     ("interaction.py", "AddressField"): ["__init__"],
     ("interaction.py", "ChoiceField"): ["__init__"],
     ("interaction.py", "CheckboxField"): ["__init__"],
+    ("interaction.py", "TextLineField"): ["__init__"],
 }
 STATIC_METHODS = {
     ("variable.py", "PossibleValueSet"): ["undetermined", "constant", "constant_ptr", "signed_range_value",
@@ -282,6 +283,7 @@ def test_plugin_call_sites_fit_the_real_signatures():
         "IntegerField": ("interaction.py", "IntegerField", "__init__"),
         "ChoiceField": ("interaction.py", "ChoiceField", "__init__"),
         "CheckboxField": ("interaction.py", "CheckboxField", "__init__"),
+        "TextLineField": ("interaction.py", "TextLineField", "__init__"),
         "Symbol": ("types.py", "Symbol", "__init__"),
         "Settings": ("settings.py", "Settings", "__init__"),
     }

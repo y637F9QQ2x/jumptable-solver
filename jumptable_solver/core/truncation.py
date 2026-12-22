@@ -121,10 +121,17 @@ def check_truncation(resolved: ResolvedSite, reader: ByteReader, arch: ArchInfo,
                        extent_count=extent.count)
     end = extent.table + extent.byte_length
     foreign = [a for a in resolved.foreign_vars if extent.table < a < end]
-    if foreign:
-        return finding("rejected", f"the data variable at {min(foreign):#x} inside Binary Ninja's bound is an object "
+    unchecked = frozenset(resolved.unchecked_vars)
+    named = [a for a in foreign if a not in unchecked]
+    if named:
+        return finding("rejected", f"the data variable at {min(named):#x} inside Binary Ninja's bound is an object "
                                    "of its own (an array, such as another jump table, or an address code refers to); "
                                    "the bound may be wrong", known_count=known_count or 0, extent_count=extent.count)
+    if foreign:
+        checked = len([a for a in resolved.data_var_starts if extent.table < a < end and a not in unchecked])
+        return finding("rejected", f"more than {checked} data variables inside Binary Ninja's bound, too many to "
+                                   "check whether each is an object of its own; the bound may be wrong",
+                       known_count=known_count or 0, extent_count=extent.count)
     shapes = candidates(extent, arch, source=site.source, image_base=resolved.image_base, constants=bases)
     try:
         fits = fit(shapes, reader, arch, known, known_count, source=site.source, should_cancel=should_cancel)

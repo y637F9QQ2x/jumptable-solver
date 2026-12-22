@@ -300,10 +300,10 @@ def _ssa_key(ssa) -> Tuple[Any, ...]:
 class _Mirror:
     """Builds an :class:`ExprNode` tree from SSA MLIL within the core's budgets.
 
-    Every node created counts against :data:`_MIRROR_BUDGET` (phi nodes and
-    the leaves made once the budget is spent included), and a shared SSA
-    variable is reused only where its subtree still fits under
-    :data:`~.core.model.MAX_EXPR_DEPTH`, so the result always passes
+    Every node made counts against :data:`_MIRROR_BUDGET` (phi nodes and
+    leaves made past the budget included), and a shared SSA variable is
+    reused only where its subtree fits under
+    :data:`~.core.model.MAX_EXPR_DEPTH`: the result passes
     :func:`~.core.expr.check_tree`.
     """
 
@@ -426,11 +426,9 @@ class _OtherStarts:
 
 class _Orphans:
     """``address in orphans``: every function starting there was created by Binary Ninja on its own, lies within
-    :data:`~.core.model.DEFAULT_SLACK` of the jump's functions, and no code outside them refers to it.
-
-    That is what a case block looks like when a linear sweep made it a
-    function before the switch was resolved; such a start only earns a
-    warning.  Answers are remembered (up to :data:`_MEMO_LIMIT`).
+    :data:`~.core.model.DEFAULT_SLACK` of the jump's functions, and no code outside them refers to it (a case
+    block a linear sweep made a function before the switch was resolved: only a warning).  Answers are
+    remembered (up to :data:`_MEMO_LIMIT`).
     """
 
     def __init__(self, bv, hull: Tuple[int, int], slack: int = DEFAULT_SLACK) -> None:
@@ -471,12 +469,11 @@ class _Orphans:
 class SiteContext:
     """Everything the core needs about one jump, and the Binary Ninja objects to write back to.
 
-    ``starts`` (every function start, shared between the jumps of a scan)
-    and ``own`` (the jump's own functions) are kept apart:
-    :attr:`other_starts` tests both without copying the large set.
-    ``pairs`` maps the raw form of each current branch target to its
-    ``(architecture, address)`` so that re-applied targets keep their
-    architecture.
+    ``starts`` (every function start, shared by the jumps of a scan) and
+    ``own`` (the jump's functions) are kept apart: :attr:`other_starts`
+    tests both without copying the large set.  ``pairs`` maps the raw form
+    of each current target to its ``(architecture, address)``, which
+    re-applied targets keep.
     """
 
     ref: SiteRef
@@ -527,10 +524,10 @@ def _current_branches(function, source: int, arch) -> List[Tuple[Any, int, bool]
     return [(b.dest_arch, int(b.dest_addr), bool(b.auto_defined)) for b in branches]
 
 
-def function_starts(bv, cancelled: Cancelled = None) -> frozenset:
-    """The start of every function in the view (cancellable)."""
+def function_starts(bv, cancelled: Cancelled = None, functions=None) -> frozenset:
+    """Every function start of the view (or of ``functions``, listed already); cancellable."""
     found: Set[int] = set()
-    for index, function in enumerate(getattr(bv, "functions", None) or []):
+    for index, function in enumerate(getattr(bv, "functions", None) or [] if functions is None else functions):
         if index % _STARTS_POLL == 0:
             _check(cancelled, "cancelled while listing the functions")
         try:
@@ -896,7 +893,8 @@ def check_site(bv, ctx: SiteContext, *, max_entries: int, cancelled: Cancelled =
         foreign = _foreign_vars(bv, starts)
     autos = frozenset(raw_target(ctx, arch, address) for arch, address, auto in ctx.current if auto)
     resolved = ResolvedSite(ctx.site, autos, ctx.tree, table_var, starts[0] if starts else None, ctx.hull,
-                            ctx.image_base, starts, ctx.other_starts, foreign, ctx.orphans)
+                            ctx.image_base, starts, ctx.other_starts, foreign, ctx.orphans,
+                            starts[MAX_FOREIGN_CHECKS:])
     return check_truncation(resolved, reader, ctx.info, ctx.segments, max_entries=max_entries,
                             code_check=code_check(bv, ctx, cancelled), should_cancel=cancelled)
 
@@ -990,22 +988,24 @@ def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = T
     result.ignored = len(read.rejected)
     segments = segment_map(bv)
     functions = list(getattr(bv, "functions", None) or [])
-    starts = frozenset(int(f.start) for f in functions)
+    starts = function_starts(bv, cancelled, functions)
     seen: Set[Tuple[str, int]] = set()
     for index, function in enumerate(functions):
         if index % _SCAN_POLL == 0:
             _check(cancelled, "cancelled while scanning")
             if progress is not None:
-                progress(f"function {index}/{len(functions)}")
+                progress(f"function {index}/{len(functions)}, {len(seen)} jumps")
         if len(seen) >= MAX_SITES:
             result.truncated = True
             log("warn", f"more than {MAX_SITES} indirect jumps; the rest are not checked")
             break
+        at = "a function"
         try:
+            at = f"the function at {int(function.start):#x}"
             branches = list(function.indirect_branches or [])
             pending = list(function.unresolved_indirect_branches or []) if unresolved else []
         except Exception as exc:
-            log("debug", f"skipped the function at {function.start:#x}: {exc}")
+            log("debug", f"skipped {at}: {exc}")
             continue
         sources: Dict[Tuple[str, int], Any] = {}
         for branch in branches:
@@ -1346,14 +1346,13 @@ def apply_items(bv, items: Sequence[ApplyItem], options: Optional[ApplyOptions] 
     """Write ``items`` in one undo step: user branches on every function containing each jump (Binary Ninja's
     own targets kept), typed and named tables, case comments, a tag and the stored state.
 
-    Jumps whose stored idiom and branches already match are skipped; when
-    every item is up to date no undo step is made.  Cancelling reverts the
-    step as far as Binary Ninja's undo goes: automatically discovered data
-    variables removed inside a table (only when tables are typed) are not
-    user actions and stay removed.  When the stored state would exceed its
-    size limit it is not updated (the view's changes are still made).  A
-    re-applied idiom replaces the jump's tag and this plugin's case lines.
-    ``update_analysis`` runs after the step.
+    Up-to-date jumps (stored idiom and branches match) are skipped; with
+    none left no undo step is made.  Cancelling reverts the step as far as
+    Binary Ninja's undo goes (automatic data variables removed inside a typed
+    table are not user actions and stay removed).  A stored state over its
+    size limit is not updated (the view still changes).  A re-applied idiom
+    replaces the jump's tag and this plugin's case lines; ``update_analysis``
+    runs after the step.
     """
     options = options or ApplyOptions()
     summary = ApplySummary()

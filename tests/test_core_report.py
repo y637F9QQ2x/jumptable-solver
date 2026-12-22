@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from jumptable_solver.core.evaluate import evaluate
 from jumptable_solver.core.idiom import parse_idiom
-from jumptable_solver.core.model import (MAX_REPORT_ROWS, EntryProblem, LoadExtent, RemainingRow, Resolution, Site, Solution,
+from jumptable_solver.core.model import (MAX_REPORT_ROWS, MAX_SITES, EntryProblem, LoadExtent, RemainingRow, Resolution, Site, Solution,
                                          SolvedRow, TargetVerdict, TruncationFinding)
 from jumptable_solver.core.report import (COMMENT_PREFIX, LOOKUP_SETTING, WRITABLE_SETTING, comment_line,
                                           markdown_report, md_escape, merge_comment, plain, plaintext_report,
@@ -182,3 +182,25 @@ def test_unreadable_stored_idioms_are_counted_in_the_totals():
     assert result.ignored_state == 3
     assert "| Stored idioms that could not be read (at least) | 3 |" in markdown_report("Report", "a.out", result)
     assert "Stored idioms that could not be read (at least): 3" in plaintext_report("Report", "a.out", result)
+
+
+def test_a_scan_cut_at_the_site_cap_reports_lower_bounds():
+    plain_result = triage([], [], [])
+    assert plain_result.sites_truncated is False
+    assert "at least" not in markdown_report("Report", "a.out", plain_result)
+    assert "stopped after" not in plaintext_report("Report", "a.out", plain_result)
+    result = triage([], [_finding("rejected", "x")], [], sites_truncated=True, ignored_state=2)
+    assert result.sites_truncated is True
+    markdown = markdown_report("Report", "a.out", result)
+    plaintext = plaintext_report("Report", "a.out", result)
+    for label in ("Solved by this plugin", "Repairable (cut short)", "Rejected", "Remaining unresolved", "Unchecked",
+                  "Complete"):
+        assert f"| {label} (at least) |" in markdown, label
+        assert f"{label} (at least): " in plaintext, label
+    assert "| Rejected (at least) | 1 |" in markdown and "Rejected (at least): 1" in plaintext
+    assert "| Stored idioms that could not be read (at least) | 2 |" in markdown
+    warning = f"the scan stopped after {MAX_SITES} indirect jumps; the rest were not checked"
+    assert f"**Warning: {warning}" in markdown and f"Warning: {warning}" in plaintext
+    assert markdown.index("stopped after") < markdown.index("## Solved")
+    for text in (markdown, plaintext):
+        assert not any(dash in text for dash in DASHES)

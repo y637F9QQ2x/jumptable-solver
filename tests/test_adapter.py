@@ -613,7 +613,7 @@ def test_scan_progress_cancellation_and_site_cap(monkeypatch):
     fixture = pic_view()
     progress = []
     adapter.scan(fixture.view, max_entries=4096, progress=progress.append)
-    assert progress == ["function 0/1"]
+    assert progress == ["function 0/1, 0 jumps"]
     with pytest.raises(AnalysisCancelled):
         adapter.scan(fixture.view, max_entries=4096, cancelled=lambda: True)
     monkeypatch.setattr(adapter, "MAX_SITES", 1)

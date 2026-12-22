@@ -32,7 +32,10 @@ come from the `Jump Table Solver` logger.
   with that value table. The suggestion is never applied without you: you
   confirm or change it in the dialog, and with `confirmApply` on (the
   default) and a UI, the preview shows every case, target and check before
-  anything is applied.
+  anything is applied. The dialog also takes an idiom text (such as one the
+  report suggests), which is used instead of the fields when not empty. An
+  answer that is not a valid idiom is reported and the dialog opens again
+  with that answer (up to 16 times; Cancel leaves).
 - **Truncated tables (experimental).** Binary Ninja ends a table at a data
   variable that starts inside it (binaryninja-api issues #8672 and #4528).
   Repair Truncated Tables finds resolved jumps whose bound gives more entries
@@ -61,6 +64,8 @@ come from the `Jump Table Solver` logger.
   rejected ones with the reason, and the jumps Binary Ninja could not resolve
   with hints: Binary Ninja's bound, a suggested idiom text, and pointers to the
   built-in settings for tables in writable memory and for large tables.
+  A scan checks at most 100,000 indirect jumps; past that the report says
+  so and its counts are lower bounds ("at least").
 - **Non-destructive.** Binary Ninja's own targets are always kept in the
   branch list, existing user symbols and user types are kept (a user array is
   only lengthened when its element type matches, and a table with a user data

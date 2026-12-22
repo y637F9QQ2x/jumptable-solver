@@ -485,3 +485,86 @@ def test_a_failing_dialog_step_releases_the_view(monkeypatch):
     monkeypatch.setattr(bn, "execute_on_main_thread", lambda func: 1 / 0)
     assert plugin.specify_idiom(fixture.view, 0x401050) is None and plugin._RUNNING == set()
     assert any("IdiomFormTask failed" in t for _l, t, _g in bn.LOG)
+
+
+# --------------------------------------------------------------------------- dialog: idiom text and re-asking
+
+
+def _form_prompts():
+    return [args for function, args in bn.PROMPTS if function == "get_form_input"]
+
+
+def test_an_invalid_answer_reopens_the_dialog_with_that_answer():
+    bn.STATE["ui"] = True
+    set_setting("confirmApply", False)
+    fixture = pic_view()
+    bn.queue_response("get_form_input", form_answer(count=0, default=0x401400))
+    bn.queue_response("get_form_input", form_answer(count=8))
+    task = plugin.specify_idiom(fixture.view, 0x401050)
+    assert task is not None and task.completed and task.summary.jumps == 1
+    assert "The switch idiom is not valid (count)" in bn.MESSAGES[0][1] and "Correct it in the dialog" in \
+        bn.MESSAGES[0][1]
+    first, second = _form_prompts()
+    assert "not valid" not in first[1][0].text and "The switch idiom is not valid (count)" in second[1][0].text
+    by_prompt = {f.prompt: f for f in second[1][1:]}
+    assert by_prompt["Entry count"].default == 0 and by_prompt["Default target (0: none)"].default == 0x401400
+    assert by_prompt[plugin.TEXT_PROMPT].default == ""
+    assert 0x401400 in [b.dest_addr for b in fixture.function.branches[("x86_64", 0x401050)]]
+
+
+def test_the_dialog_is_reopened_a_bounded_number_of_times():
+    fixture = pic_view()
+    for _ in range(plugin.MAX_FORM_ATTEMPTS + 3):
+        bn.queue_response("get_form_input", form_answer(count=0))
+    assert plugin.specify_idiom(fixture.view, 0x401050) is None
+    assert len(_form_prompts()) == plugin.MAX_FORM_ATTEMPTS
+    assert fixture.function.branches == {} and fixture.view.mutations == []
+    assert plugin._RUNNING == set()
+
+
+def test_the_idiom_text_field_overrides_the_fields():
+    fixture = pic_view()
+    text = "table=0x402000 count=8 size=4 signed kind=relative base=table default=0x401400"
+    bn.queue_response("get_form_input", {plugin.TEXT_PROMPT: "  " + text + "  ", **form_answer(count=0)})
+    task = plugin.specify_idiom(fixture.view, 0x401050)
+    assert task.completed and task.summary.jumps == 1
+    assert task.idiom == parse_idiom(text, source=0x401050)
+    (_title, fields) = _form_prompts()[0]
+    text_field = fields[1]
+    assert isinstance(text_field, bn.TextLineField) and text_field.prompt == plugin.TEXT_PROMPT
+
+
+def test_an_invalid_idiom_text_reopens_the_dialog_with_the_text():
+    fixture = pic_view()
+    bn.queue_response("get_form_input", {plugin.TEXT_PROMPT: "table=0x402000 count=0"})
+    assert plugin.specify_idiom(fixture.view, 0x401050) is None  # the second dialog is cancelled
+    assert any("The switch idiom is not valid (count)" in t for _l, t, _g in bn.LOG)
+    first, second = _form_prompts()
+    assert {f.prompt: f for f in second[1][1:]}[plugin.TEXT_PROMPT].default == "table=0x402000 count=0"
+    set_setting("maxEntries", 4)
+    bn.queue_response("get_form_input", {plugin.TEXT_PROMPT: PIC_IDIOM})
+    assert plugin.specify_idiom(fixture.view, 0x401050) is None
+    assert any("limit of 4 entries" in t for _l, t, _g in bn.LOG)
+    assert fixture.function.branches == {}
+
+
+def test_a_non_string_text_answer_counts_as_empty():
+    fixture = pic_view()
+    bn.queue_response("get_form_input", {plugin.TEXT_PROMPT: None})
+    task = plugin.specify_idiom(fixture.view, 0x401050)
+    assert task.completed and task.summary.jumps == 1  # the pre-filled suggestion was used
+
+
+def test_a_scan_cut_at_the_site_cap_is_reported(monkeypatch):
+    monkeypatch.setattr(plugin.adapter, "MAX_SITES", 1)
+    fixture = pic_view(resolved=True, known=5, intruder=True, count=12)
+    other = fixture.view.add_fake_function(0x401800, 0x401900)
+    other.unresolved.append((fixture.arch, 0x401850))
+    assert plugin.triage(fixture.view).sites_truncated is True
+    assert plugin.repair(fixture.view, apply=False).triage.sites_truncated is True
+    task = plugin.report_command(fixture.view)
+    assert task.completed and task.triage.sites_truncated is True
+    markdown = bn.REPORTS[-1][2]
+    assert "| Repairable (cut short) (at least) | 1 |" in markdown and "the scan stopped after" in markdown
+    monkeypatch.setattr(plugin.adapter, "MAX_SITES", 100000)
+    assert plugin.triage(fixture.view).sites_truncated is False

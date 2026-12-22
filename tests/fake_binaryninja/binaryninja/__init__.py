@@ -466,11 +466,20 @@ class CheckboxField:
         self.result: Optional[bool] = None
 
 
+class TextLineField:
+    """Binary Ninja stores the answer as a string (``stringResult``)."""
+
+    def __init__(self, prompt: str, default: Optional[str] = None) -> None:
+        self.prompt = prompt
+        self.default = default
+        self.result: Optional[str] = None
+
+
 def get_form_input(fields: List[Any], title: str) -> bool:
     """A queued response of ``False``/``None`` (or none) cancels; a dict (prompt -> value) overrides the defaults."""
     for item in fields:
         if not isinstance(item, (str, type(None), LabelField, IntegerField, AddressField, ChoiceField,
-                                 CheckboxField)):
+                                 CheckboxField, TextLineField)):
             raise TypeError(f"unsupported form field {item!r}")
     answer = _answer("get_form_input", (title, list(fields)), None)
     if answer is None or answer is False:

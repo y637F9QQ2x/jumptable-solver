@@ -277,3 +277,20 @@ def test_case_blocks_that_became_functions_only_warn():
     assert finding.status == "repairable"
     (warned,) = [v for v in finding.verdicts if v.warnings]
     assert warned.target == orphan and "nothing else calls" in warned.warnings[0]
+
+
+def test_too_many_data_variables_inside_the_bound_are_named_as_such():
+    inside = tuple(TABLE + 0x20 + 4 * i for i in range(6))
+    checked, unchecked = inside[:2], inside[2:]
+    crowded = check_truncation(site(5, data_var_starts=inside, foreign_vars=unchecked, unchecked_vars=unchecked),
+                               reader(targets(12)), X64, SEGMENTS)
+    assert crowded.status == "rejected" and crowded.extent_count == 12
+    assert crowded.reason == ("more than 2 data variables inside Binary Ninja's bound, too many to check whether "
+                              "each is an object of its own; the bound may be wrong")
+    assert "the data variable at" not in crowded.reason
+    named = check_truncation(site(5, data_var_starts=inside, foreign_vars=(checked[1],) + unchecked,
+                                  unchecked_vars=unchecked), reader(targets(12)), X64, SEGMENTS)
+    assert named.status == "rejected" and f"the data variable at {checked[1]:#x}" in named.reason
+    outside = check_truncation(site(5, foreign_vars=(TABLE + 0x1000,), unchecked_vars=(TABLE + 0x1000,)),
+                               reader(targets(12)), X64, SEGMENTS)
+    assert outside.status == "repairable"  # unchecked variables outside the bound do not matter either

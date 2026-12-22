@@ -22,7 +22,7 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.errors import AnalysisCancelled, ParseError
-from .core.idiom import FORM_FIELDS, fields_from_idiom, idiom_from_fields, parse_idiom
+from .core.idiom import FORM_FIELDS, check_idiom, fields_from_idiom, idiom_from_fields, parse_idiom
 from .core.model import MAX_ENTRIES, Idiom, Solution, Triage
 from .core.report import markdown_report, md_escape, plaintext_report, preview_markdown, preview_plaintext, \
     preview_summary
@@ -348,7 +348,8 @@ class ScanTask(_Task):
                                  unresolved=self.unresolved, allow_partial=self.options.allow_partial,
                                  progress=self._progress, cancelled=self._cancelled)
         self.triage = build_triage(self.scan.solved, [f for f, _ctx in self.scan.findings], self.scan.remaining,
-                                   lookup_limit=limit, ignored_state=self.scan.ignored)
+                                   lookup_limit=limit, ignored_state=self.scan.ignored,
+                                   sites_truncated=self.scan.truncated)
         return self.triage
 
     def _report(self, result: Triage, applied: List[Tuple[str, str]] = (), force: bool = False) -> None:
@@ -443,9 +444,20 @@ def _safe_check(check: Callable) -> Callable:
     return wrapper
 
 
-def _form(bv, ctx: adapter.SiteContext, values: Dict[str, Any], note: str) -> Tuple[list, Dict[str, Any]]:
+#: The dialog's optional text field: a one-line idiom text (as the report suggests) used instead of the fields.
+TEXT_PROMPT = "Idiom text (overrides the fields when not empty)"
+_TEXT_KEY = "_text"
+#: How often the dialog is shown again after an answer that is not a valid idiom.
+MAX_FORM_ATTEMPTS = 16
+
+
+def _form(bv, ctx: adapter.SiteContext, values: Dict[str, Any], note: str,
+          text: str = "") -> Tuple[list, Dict[str, Any]]:
     fields: list = [bn.LabelField(f"Jump at {ctx.site.source:#x} ({ctx.info.name}). {note}")]
     by_key: Dict[str, Any] = {}
+    text_item = bn.TextLineField(TEXT_PROMPT, text)
+    fields.append(text_item)
+    by_key[_TEXT_KEY] = text_item
     for spec in FORM_FIELDS:
         default = values[spec.key]
         if spec.kind == "address":
@@ -513,19 +525,38 @@ class IdiomFormTask(_Task):
                 _release(guard)
 
 
+def _idiom_from_answers(ctx: adapter.SiteContext, answers: Dict[str, Any], text: str, options: Options) -> Idiom:
+    """The idiom of one dialog answer: the idiom text when it is not empty, else the fields (raises ParseError)."""
+    if text.strip():
+        return check_idiom(parse_idiom(text, source=ctx.site.source, arch=ctx.info), ctx.info, options.max_entries)
+    return idiom_from_fields(answers, ctx.info, options.max_entries)
+
+
 def _ask_idiom(bv, ctx: adapter.SiteContext, idiom: Optional[Idiom], defaults: Dict[str, Any], note: str,
                options: Options) -> Optional[Idiom]:
-    """Show the dialog and return the idiom it describes (``None``: cancelled or invalid, with a message)."""
-    fields, by_key = _form(bv, ctx, fields_from_idiom(idiom, defaults), note)
-    if not bn.get_form_input(fields, f"{MENU}: jump at {ctx.site.source:#x}"):
-        return None
-    answers = {key: getattr(item, "result", None) for key, item in by_key.items()}
-    try:
-        return idiom_from_fields(answers, ctx.info, options.max_entries)
-    except ParseError as exc:
-        _notify(f"The switch idiom is not valid ({exc.field or 'idiom'}): {exc.message}; nothing was changed.",
-                level="error")
-        return None
+    """Show the dialog and return the idiom it describes (``None``: cancelled).
+
+    An answer that is not a valid idiom is reported and the dialog is shown
+    again, filled with that answer, at most :data:`MAX_FORM_ATTEMPTS` times.
+    """
+    values = fields_from_idiom(idiom, defaults)
+    text = ""
+    shown = note
+    for _attempt in range(MAX_FORM_ATTEMPTS):
+        fields, by_key = _form(bv, ctx, values, shown, text)
+        if not bn.get_form_input(fields, f"{MENU}: jump at {ctx.site.source:#x}"):
+            return None
+        raw_text = getattr(by_key.pop(_TEXT_KEY), "result", None)
+        text = raw_text if isinstance(raw_text, str) else ""
+        answers = {key: getattr(item, "result", None) for key, item in by_key.items()}
+        values = {key: values[key] if answers.get(key) is None else answers[key] for key in values}
+        try:
+            return _idiom_from_answers(ctx, answers, text, options)
+        except ParseError as exc:
+            problem = f"The switch idiom is not valid ({exc.field or 'idiom'}): {exc.message}"
+            _notify(f"{problem}; nothing was changed. Correct it in the dialog, or cancel it.", level="error")
+            shown = f"{note} {problem}."
+    return None
 
 
 def specify_idiom(bv, address) -> Optional[SpecifyTask]:
@@ -646,7 +677,7 @@ def triage(bv) -> Triage:
     scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit,
                            allow_partial=options.allow_partial)
     return build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit,
-                        ignored_state=scanned.ignored)
+                        ignored_state=scanned.ignored, sites_truncated=scanned.truncated)
 
 
 def repair(bv, apply: bool = True) -> RepairResult:
@@ -656,7 +687,7 @@ def repair(bv, apply: bool = True) -> RepairResult:
     scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit, unresolved=False,
                            allow_partial=options.allow_partial)
     result = build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit,
-                          ignored_state=scanned.ignored)
+                          ignored_state=scanned.ignored, sites_truncated=scanned.truncated)
     repairable = [(f, ctx) for f, ctx in scanned.findings if f.status == "repairable"]
     if not apply or not repairable:
         return RepairResult(result, False)

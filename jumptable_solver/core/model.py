@@ -307,7 +307,8 @@ class ResolvedSite:
     warning (automatically created near the jump, with no other callers).
     ``foreign_vars`` are data variables inside the bound that look like
     objects of their own (an array, or an address code refers to), which a
-    repair must not run over.
+    repair must not run over.  ``unchecked_vars`` are those of them that were
+    not looked at (too many data variables inside the bound to check each).
     """
 
     site: Site
@@ -321,6 +322,7 @@ class ResolvedSite:
     other_starts: Container[int] = frozenset()
     foreign_vars: Tuple[int, ...] = ()
     soft_starts: Container[int] = frozenset()
+    unchecked_vars: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,3 +388,5 @@ class Triage:
     lookup_limit: int = 4095
     #: Stored sites that could not be read (left out of the Solved section).
     ignored_state: int = 0
+    #: The scan stopped at :data:`MAX_SITES` indirect jumps: the counts are lower bounds.
+    sites_truncated: bool = False
