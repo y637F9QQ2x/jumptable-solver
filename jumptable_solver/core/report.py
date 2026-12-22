@@ -176,12 +176,13 @@ def preview_plaintext(title: str, solution: Solution, *, current: Sequence[int],
 
 
 def triage(solved: Sequence[SolvedRow], findings: Sequence[TruncationFinding], remaining: Sequence[RemainingRow],
-           *, lookup_limit: int = 4095) -> Triage:
-    """Sort the findings of a scan into the report's sections."""
+           *, lookup_limit: int = 4095, ignored_state: int = 0) -> Triage:
+    """Sort the findings of a scan into the report's sections (``ignored_state``: stored sites that could not be
+    read)."""
     by_status = {status: [f for f in findings if f.status == status]
                  for status in ("repairable", "rejected", "unchecked", "complete")}
     return Triage(tuple(solved), tuple(by_status["repairable"]), tuple(by_status["rejected"]), tuple(remaining),
-                  tuple(by_status["unchecked"]), len(by_status["complete"]), lookup_limit)
+                  tuple(by_status["unchecked"]), len(by_status["complete"]), lookup_limit, ignored_state)
 
 
 def _repair_details(row: TruncationFinding) -> Tuple[str, List[str], str]:
@@ -220,7 +221,8 @@ def _remaining_notes(row: RemainingRow, lookup_limit: int) -> List[str]:
 def _totals(result: Triage) -> List[Tuple[str, int]]:
     return [("Solved by this plugin", len(result.solved)), ("Repairable (cut short)", len(result.repairable)),
             ("Rejected", len(result.rejected)), ("Remaining unresolved", len(result.remaining)),
-            ("Unchecked", len(result.unchecked)), ("Complete", result.complete)]
+            ("Unchecked", len(result.unchecked)), ("Complete", result.complete)] + \
+        ([("Stored idioms that could not be read (at least)", result.ignored_state)] if result.ignored_state else [])
 
 
 def markdown_report(title: str, file_name: str, result: Triage, applied: Sequence[Tuple[str, str]] = ()) -> str:

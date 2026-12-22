@@ -174,3 +174,11 @@ def test_the_repair_preview_lists_every_new_target_and_data_variable():
                     verdicts=tuple(TargetVerdict(t, True, (), ("x",)) for t in range(20)))
     detail = markdown_report("R", "a", triage([], [lots], []))
     assert "and 36 more" in detail and "and 4 more with warnings" in detail
+
+
+def test_unreadable_stored_idioms_are_counted_in_the_totals():
+    assert "could not be read" not in markdown_report("Report", "a.out", triage([], [], []))
+    result = triage([], [], [], ignored_state=3)
+    assert result.ignored_state == 3
+    assert "| Stored idioms that could not be read (at least) | 3 |" in markdown_report("Report", "a.out", result)
+    assert "Stored idioms that could not be read (at least): 3" in plaintext_report("Report", "a.out", result)

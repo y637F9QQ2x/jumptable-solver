@@ -230,3 +230,76 @@ def test_the_targets_are_dropped_without_dumping_the_whole_state(monkeypatch):
     assert max(size for size, _targets in dumps) <= piece < limit
     assert sum(size for size, targets in dumps if targets) <= limit + piece  # stopped once past the limit
     assert len(full) > 4 * limit
+
+
+# --------------------------------------------------------------------------- read_state: one bad site is skipped
+
+
+def test_read_state_skips_only_the_bad_sites_and_lists_them():
+    data = json.loads(encode_state([entry(), entry(offset=0x2000)], 0x1000))
+    data["sites"]["x86_64@0x2000"]["origin"] = "bogus"
+    data["sites"]["nokey"] = {"idiom": "count=1"}
+    data["sites"]["arm@0x10"] = {"idiom": "count=1", "origin": "manual"}
+    read = state.read_state(json.dumps(data), start=0x1000)
+    assert [e.offset for e in read.entries] == [0x1050] and read.start == 0x1000
+    assert {site.key: site.reason for site in read.rejected} == {
+        "x86_64@0x2000": "the stored state has an unknown origin", "nokey": "the stored state has an invalid site key",
+        "arm@0x10": "the stored state has an invalid idiom (table= is required)"}
+    assert read.rejected[0].value == data["sites"]["x86_64@0x2000"]  # kept as stored
+    assert sum(read.reasons().values()) == 3
+    with pytest.raises(ParseError, match="unknown origin"):  # the strict reader still refuses the whole state
+        decode_state(json.dumps(data), start=0x1000)
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.update(format="other"), lambda d: d.update(version=2), lambda d: d.update(start=-1),
+    lambda d: d.update(sites=[]),
+])
+def test_read_state_still_refuses_a_bad_frame(change):
+    with pytest.raises(ParseError):
+        state.read_state(_broken(change), start=0x1000)
+    with pytest.raises(ParseError):
+        state.read_state(b"{}")
+
+
+def test_read_state_checks_the_rebased_idiom_against_the_address_size():
+    wide = entry(arch="x86", offset=0x10, idiom=parse_idiom("table=0xfffff000 count=1"))
+    text = encode_state([wide, entry(arch="x86", offset=0x20, idiom=parse_idiom("table=0x1000 count=1"))], 0)
+    read = state.read_state(text, start=0x2000, address_size=4)  # 0xfffff000 + 0x2000 needs 33 bits
+    assert [e.offset for e in read.entries] == [0x20]
+    assert [(s.key, s.reason) for s in read.rejected] == [("x86@0x10", "idioms that do not fit the view's 32-bit "
+                                                                        "addresses")]
+    assert len(state.read_state(text, start=0x2000).entries) == 2  # 64-bit addresses: both fit
+    assert len(decode_state(text, start=0x2000)) == 2
+
+
+def test_encode_state_writes_unreadable_sites_back_unchanged():
+    data = json.loads(encode_state([entry(), entry(offset=0x2000)], 0x1000))
+    data["sites"]["x86_64@0x2000"]["origin"] = "bogus"
+    bad = data["sites"]["x86_64@0x2000"]
+    read = state.read_state(json.dumps(data), start=0x1000)
+    text = encode_state(list(read.entries) + [entry(offset=0x3000)], 0x1000, keep=read)
+    again = state.read_state(text, start=0x1000)
+    assert sorted(e.offset for e in again.entries) == [0x1050, 0x3000]
+    assert [(s.key, s.value) for s in again.rejected] == [("x86_64@0x2000", bad)]  # not erased
+    replaced = encode_state([entry(offset=0x2000)], 0x1000, keep=read)  # a new entry under the same key wins
+    assert state.read_state(replaced, start=0x1000).rejected == ()
+    assert encode_state([entry()], 0x1000, keep=state.StateRead()) == encode_state([entry()], 0x1000)
+
+
+def test_encode_state_refuses_to_move_or_lose_unreadable_sites():
+    data = json.loads(encode_state([entry()], 0x1000))
+    data["sites"]["x86_64@0x2000"] = {"idiom": "nonsense", "origin": "manual"}
+    read = state.read_state(json.dumps(data), start=0x5000)  # the view was rebased since
+    with pytest.raises(ParseError, match="another view start"):
+        encode_state(read.entries, 0x5000, keep=read)
+    odd = state.StateRead((), (state.RejectedSite("x@0x1", object(), "odd"),), 0)
+    with pytest.raises(ParseError, match="cannot be stored again"):
+        encode_state([], 0, keep=odd)
+    with pytest.raises(TypeError):
+        encode_state([], 0, keep=state.StateRead((), ("x@0x1",), 0))
+    full = state.StateRead((), tuple(state.RejectedSite(f"x@{i:#x}", {}, "odd") for i in range(MAX_SITES)), 0)
+    with pytest.raises(LimitError):
+        encode_state([entry()], 0, keep=full)
+    with pytest.raises(LimitError):
+        encode_state([], 0, keep=full, limit=100)

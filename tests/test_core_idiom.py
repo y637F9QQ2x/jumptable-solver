@@ -237,3 +237,15 @@ def test_case_values_are_signed_64_bit_and_fit_the_dialog():
         fields = fields_from_idiom(parse_idiom(f"table=0x10 count=1 first={value}"))
         signed = ((fields["first"] + (1 << 63)) % (1 << 64)) - (1 << 63)  # what the dialog's c_longlong keeps
         assert signed == fields["first"] == value
+
+
+def test_the_last_case_value_must_fit_in_a_signed_64_bit_integer():
+    top = (1 << 63) - 1
+    assert check_idiom(Idiom(0x1000, 3, first_case=top - 2)).first_case == top - 2
+    with pytest.raises(ParseError, match="last case value") as caught:
+        parse_idiom("table=0x1000 count=3 size=4 first=9223372036854775807")
+    assert caught.value.field == "first"
+    with pytest.raises(ParseError, match="last case value"):
+        check_idiom(Idiom(0x1000, 1, first_case=top - 1, value_table=0x2000, value_count=3))
+    assert check_idiom(Idiom(0x1000, 1, first_case=top - 2, value_table=0x2000, value_count=3))
+    assert check_idiom(Idiom(0x1000, 3, first_case=-(1 << 63)))

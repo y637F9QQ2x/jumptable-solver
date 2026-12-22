@@ -384,3 +384,5 @@ class Triage:
     unchecked: Tuple[TruncationFinding, ...] = ()
     complete: int = 0
     lookup_limit: int = 4095
+    #: Stored sites that could not be read (left out of the Solved section).
+    ignored_state: int = 0

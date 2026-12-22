@@ -223,3 +223,14 @@ def test_suggest_gives_up_after_too_many_entry_reads(monkeypatch):
     monkeypatch.setattr(shapes, "MAX_SHAPE_DECODES", 23)
     assert suggest(SPREAD, table, X64, code, None) is None
     assert suggest(SPREAD[2:], table, X64, code, None) == SPREAD[2]
+
+
+def test_candidates_never_give_case_values_past_the_signed_64_bit_range():
+    from jumptable_solver.core.model import MAX_CASE, MIN_CASE
+    assert shapes.cases_fit(MAX_CASE - 4, 5) and not shapes.cases_fit(MAX_CASE - 3, 5)
+    assert shapes.cases_fit(MIN_CASE, 5) and not shapes.cases_fit(MIN_CASE - 1, 1)
+    edge = candidates(LoadExtent(0x402000, 4, 5, first_index=MAX_CASE - 4), X64)
+    assert edge and {c.first_case for c in edge} == {MAX_CASE - 4}
+    over = candidates(LoadExtent(0x402000, 4, 5, first_index=MAX_CASE - 1), X64)  # would end past MAX_CASE
+    assert over and {c.first_case for c in over} == {0}
+    assert all(c.first_case + c.count - 1 <= MAX_CASE for c in over + edge)

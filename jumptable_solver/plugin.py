@@ -348,7 +348,7 @@ class ScanTask(_Task):
                                  unresolved=self.unresolved, allow_partial=self.options.allow_partial,
                                  progress=self._progress, cancelled=self._cancelled)
         self.triage = build_triage(self.scan.solved, [f for f, _ctx in self.scan.findings], self.scan.remaining,
-                                   lookup_limit=limit)
+                                   lookup_limit=limit, ignored_state=self.scan.ignored)
         return self.triage
 
     def _report(self, result: Triage, applied: List[Tuple[str, str]] = (), force: bool = False) -> None:
@@ -645,7 +645,8 @@ def triage(bv) -> Triage:
     limit = lookup_limit(bv)
     scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit,
                            allow_partial=options.allow_partial)
-    return build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit)
+    return build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit,
+                        ignored_state=scanned.ignored)
 
 
 def repair(bv, apply: bool = True) -> RepairResult:
@@ -654,7 +655,8 @@ def repair(bv, apply: bool = True) -> RepairResult:
     limit = lookup_limit(bv)
     scanned = adapter.scan(bv, max_entries=options.max_entries, lookup_limit=limit, unresolved=False,
                            allow_partial=options.allow_partial)
-    result = build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit)
+    result = build_triage(scanned.solved, [f for f, _ctx in scanned.findings], scanned.remaining, lookup_limit=limit,
+                          ignored_state=scanned.ignored)
     repairable = [(f, ctx) for f, ctx in scanned.findings if f.status == "repairable"]
     if not apply or not repairable:
         return RepairResult(result, False)

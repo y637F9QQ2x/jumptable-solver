@@ -223,6 +223,9 @@ def check_idiom(idiom: Idiom, arch: Optional[ArchInfo] = None, max_entries: int 
             raise LimitError(f"vcount is more than {MAX_ENTRIES}", field="vcount")
         if idiom.value_table + idiom.value_count * idiom.value_size - 1 > mask:
             raise ParseError("the value table runs past the end of the address space", field="values")
+    if idiom.first_case + max(idiom.count, idiom.value_count) - 1 > MAX_CASE:
+        raise ParseError("the last case value (first plus the number of cases, minus 1) must fit in a signed 64-bit "
+                         "integer", field="first")
     if idiom.kind == "slot":
         length = idiom.count * idiom.stride
     else:

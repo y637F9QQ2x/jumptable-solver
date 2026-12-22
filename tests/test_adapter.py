@@ -1115,3 +1115,84 @@ def test_the_fake_models_the_real_interworking_and_dialog_fields():
     thumb, address = arm.get_associated_arch_by_address(0x8301)
     assert (thumb.name, address) == ("thumb2", 0x8300) and arm.get_associated_arch_by_address(0x8302)[0] is arm
     assert bn.IntegerField("x", (1 << 64) - 5).default == -5 and bn.AddressField("y", None, 0, -1).default == (1 << 64) - 1
+
+
+# --------------------------------------------------------------------------- unreadable stored sites are kept
+
+
+def _with_a_bad_site(fixture, start=None):
+    """The fixture's stored state plus one site that cannot be read (written for ``start``, default the view's)."""
+    data = json.loads(fixture.view.query_metadata(STATE_KEY))
+    bad = {"idiom": "table=0x402000 count=2", "origin": "bogus", "targets": [], "auto": []}
+    data["sites"]["x86_64@0x9000"] = bad
+    if start is not None:
+        data["start"] = start
+    fixture.view.put_metadata(STATE_KEY, json.dumps(data))
+    return bad
+
+
+def test_one_unreadable_site_does_not_lose_the_others_and_is_kept_when_writing():
+    fixture = pic_view()
+    apply_idiom(fixture)
+    bad = _with_a_bad_site(fixture)
+    assert list(adapter.load_state(fixture.view)) == [("x86_64", 0x401050)]  # the good site is still read
+    assert any("at least 1 stored sites were ignored (the stored state has an unknown origin)" in t
+               for _l, t, _g in bn.LOG)
+    scan = adapter.scan(fixture.view, max_entries=4096)
+    assert scan.ignored == 1 and [row.verdict for row in scan.solved] == ["ok"]
+    shorter = PIC_IDIOM.replace("count=8", "count=4").replace(" default=0x401400", "")
+    _ctx, _solution, summary = apply_idiom(fixture, shorter)
+    assert summary.jumps == 1 and summary.stored and summary.state_ignored == 1
+    assert ("Unreadable stored idioms kept (at least)", "1") in summary.rows()
+    raw = json.loads(fixture.view.query_metadata(STATE_KEY))
+    assert raw["sites"]["x86_64@0x9000"] == bad  # written back unchanged, not erased
+    (entry,) = adapter.load_state(fixture.view).values()
+    assert entry.idiom == parse_idiom(shorter)
+    assert not any("could not be read" in name for name, _v in adapter.ApplySummary().rows())
+
+
+def test_unreadable_sites_of_another_view_start_are_not_overwritten():
+    fixture = pic_view()
+    apply_idiom(fixture)
+    _with_a_bad_site(fixture, start=0x300000)
+    before = fixture.view.query_metadata(STATE_KEY)
+    shorter = PIC_IDIOM.replace("count=8", "count=4").replace(" default=0x401400", "")
+    _ctx, _solution, summary = apply_idiom(fixture, shorter)
+    assert summary.jumps == 1 and not summary.stored and "another view start" in summary.notes[-1]
+    assert fixture.view.query_metadata(STATE_KEY) == before
+
+
+def test_idioms_too_wide_for_the_view_are_kept_in_the_stored_state():
+    view = bn.BinaryView(bytes(16), start=0x1000, arch=bn.Architecture("x86", 4))
+    entries = [StateEntry("x86", 0x10, parse_idiom("table=0x100000000 count=1"), "manual"),
+               StateEntry("x86", 0x20, parse_idiom("table=0x2000 count=1"), "manual")]
+    view.put_metadata(STATE_KEY, encode_state(entries, 0x1000))
+    state, read = adapter._read_stored(view)
+    assert list(state) == [("x86", 0x1020)] and [site.key for site in read.rejected] == ["x86@0x10"]
+    kept = encode_state(read.entries, 0x1000, keep=read)
+    assert len(decode_state(kept, start=0x1000)) == 2  # nothing lost
+
+
+def test_jumps_tagged_counts_only_jumps_that_got_a_tag():
+    fixture = pic_view()
+    fixture.function.fail["add_tag"] = RuntimeError("no")
+    _ctx, _solution, summary = apply_idiom(fixture)
+    assert summary.jumps == 1 and summary.tags == 0 and summary.errors >= 1
+    again = pic_view()
+    _ctx, _solution, summary = apply_idiom(again)
+    assert summary.tags == 1 and again.function.tags
+
+
+def test_a_first_index_past_the_case_range_is_noted(monkeypatch):
+    import dataclasses
+    fixture = pic_view()
+    ctx = context(fixture)
+    real = adapter.plan
+    monkeypatch.setattr(adapter, "plan", lambda tree, info: dataclasses.replace(real(tree, info),
+                                                                                first_index=(1 << 63) - 2))
+    idiom, defaults, note = adapter.form_defaults(fixture.view, ctx, 4096)
+    assert "gives no 64-bit cases: first= is 0" in note and defaults.get("first", 0) == 0
+    assert idiom is None or idiom.first_case == 0
+    row = adapter.remaining_row(fixture.view, ctx, max_entries=4096, lookup_limit=4095)
+    assert "gives no 64-bit cases" in row.note
+    assert row.suggestion is None or "first=0" in row.suggestion or "first=" not in row.suggestion

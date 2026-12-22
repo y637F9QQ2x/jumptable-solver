@@ -13,7 +13,7 @@ from .model import (CANCEL_POLL, DEFAULT_SLACK, MAX_CANDIDATES, MAX_CASE, MAX_EN
 from .reader import ByteReader
 from .validate import CodeCheck
 
-__all__ = ["candidates", "fit", "suggest", "with_count"]
+__all__ = ["candidates", "cases_fit", "fit", "suggest", "with_count"]
 
 
 def _shifts(size: int, arch: ArchInfo) -> Tuple[int, ...]:
@@ -27,6 +27,11 @@ def _shifts(size: int, arch: ArchInfo) -> Tuple[int, ...]:
     return (0,)
 
 
+def cases_fit(first: int, count: int) -> bool:
+    """Whether ``count`` case values from ``first`` on all fit in a signed 64-bit integer."""
+    return MIN_CASE <= first and first + max(count, 1) - 1 <= MAX_CASE
+
+
 def candidates(extent: LoadExtent, arch: ArchInfo, *, source: Optional[int] = None, image_base: int = 0,
                constants: Iterable[int] = ()) -> Tuple[Idiom, ...]:
     """Idioms that read ``extent``'s entries, most likely first (at most :data:`~.model.MAX_CANDIDATES`).
@@ -38,11 +43,13 @@ def candidates(extent: LoadExtent, arch: ArchInfo, *, source: Optional[int] = No
     2 and 1 bits (instruction units), as far as the instruction alignment
     allows, larger shifts first, and 4-byte offsets on architectures with
     4-byte instructions also shifted by 2 bits, after the unshifted form.
-    The first case value is the start of Binary Ninja's index range.
+    The first case value is the start of Binary Ninja's index range, or 0
+    when the case values of that range do not fit in a signed 64-bit
+    integer (see :func:`cases_fit`; callers note that the numbering changed).
     """
     size = extent.entry_size
     stride = extent.stride
-    first = extent.first_index if MIN_CASE <= extent.first_index <= MAX_CASE else 0
+    first = extent.first_index if cases_fit(extent.first_index, extent.count) else 0
     found: List[Idiom] = []
 
     def add(**fields) -> bool:

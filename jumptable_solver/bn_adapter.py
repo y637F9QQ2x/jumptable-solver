@@ -13,14 +13,14 @@ from .core.errors import AnalysisCancelled, ParseError
 from .core.evaluate import case_labels, evaluate
 from .core.expr import constants
 from .core.idiom import check_idiom, format_idiom, table_extent, value_extent
-from .core.model import (CANCEL_POLL, DEFAULT_SLACK, MAX_CASE, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_SITES,
-                         MAX_SSA_EXPANSIONS, MAX_TABLE_BYTES, MIN_CASE, U64, VALUE_SIZES, ArchInfo, ExprNode, Idiom,
+from .core.model import (DEFAULT_SLACK, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_SITES,
+                         MAX_SSA_EXPANSIONS, MAX_TABLE_BYTES, U64, VALUE_SIZES, ArchInfo, ExprNode, Idiom,
                          LoadExtent, RemainingRow, ResolvedSite, Segment, SegmentMap, Site, Solution, SolvedRow,
                          TableVar, TruncationFinding, VRange, arch_profile, normalize_target)
 from .core.reader import ByteReader
 from .core.report import comment_line, merge_comment, strip_comment, tag_text
-from .core.shapes import candidates, suggest
-from .core.state import STATE_KEY, StateEntry, decode_state, encode_state
+from .core.shapes import candidates, cases_fit, suggest
+from .core.state import STATE_KEY, StateEntry, StateRead, encode_state, read_state
 from .core.truncation import check_truncation, plan, value_table
 from .core.validate import CodeCheck, decide, validate
 
@@ -749,7 +749,8 @@ def form_defaults(bv, ctx: SiteContext, max_entries: int,
                 f"Binary Ninja gives no bound for the jump table, but one for a value table: {hint.count} entries "
                 f"of {hint.entry_size} bytes at {hint.table:#x}. Fill in the jump table.")
         return None, {"table": 0, "count": 1}, "Binary Ninja gives no bound for this jump's table: fill in the idiom."
-    first = extent.first_index if MIN_CASE <= extent.first_index <= MAX_CASE else 0
+    fits = cases_fit(extent.first_index, extent.count)
+    first = extent.first_index if fits else 0
     defaults = {"table": extent.table, "count": extent.count, "size": (1, 2, 4, 8).index(extent.entry_size),
                 "stride": extent.stride, "first": first}
     if extent.count > max_entries:
@@ -765,6 +766,8 @@ def form_defaults(bv, ctx: SiteContext, max_entries: int,
                     other_starts=ctx.other_starts, soft_starts=ctx.orphans, code_check=code_check(bv, ctx, cancelled),
                     should_cancel=cancelled)
     note = f"Binary Ninja's bound: {extent.count} entries of {extent.entry_size} bytes at {extent.table:#x}."
+    if not fits:
+        note += f" Its first index {extent.first_index} gives no 64-bit cases: first= is 0."
     if guess is not None:
         return guess, {}, note + " The shape below is a guess: check it in the preview."
     return None, defaults, note + " No table shape decoded to valid code: fill in the rest."
@@ -773,41 +776,28 @@ def form_defaults(bv, ctx: SiteContext, max_entries: int,
 # --------------------------------------------------------------------------- stored state
 
 
-def load_state(bv, cancelled: Cancelled = None) -> Dict[Tuple[str, int], StateEntry]:
-    """The applied idioms stored in the view, keyed by ``(arch name, jump address)`` (empty when corrupt).
-
-    Entries whose idiom no longer fits the view's address width are left
-    out with a warning.
-    """
-    getter = getattr(bv, "query_metadata", None)
-    if not callable(getter):
-        return {}
+def _read_stored(bv, cancelled: Cancelled = None) -> Tuple[Dict[Tuple[str, int], StateEntry], StateRead]:
+    """:func:`load_state`'s entries and what was read."""
     try:
-        text = getter(STATE_KEY)
-    except Exception:  # KeyError when nothing is stored
-        return {}
+        text = bv.query_metadata(STATE_KEY)
+    except Exception:  # no metadata API, or KeyError when nothing is stored
+        return {}, StateRead()
     start = int(getattr(bv, "start", 0))
+    size = getattr(getattr(bv, "arch", None), "address_size", 8)  # odd values count as 8
     try:
-        entries = decode_state(text, start=start, should_cancel=cancelled)
+        read = read_state(text, start=start, address_size=size, should_cancel=cancelled)
     except ParseError as exc:
         log("warn", f"the stored {STATE_KEY} is ignored: {exc}")
-        return {}
-    size = getattr(getattr(bv, "arch", None), "address_size", 8)
-    size = size if isinstance(size, int) and not isinstance(size, bool) else 8
-    state: Dict[Tuple[str, int], StateEntry] = {}
-    dropped = 0
-    for index, entry in enumerate(entries):
-        if index % CANCEL_POLL == 0:
-            _check(cancelled, "cancelled while reading the stored state")
-        try:
-            check_idiom(entry.idiom, arch_profile(entry.arch, size))
-        except ParseError:
-            dropped += 1
-            continue
-        state[(entry.arch, (start + entry.offset) & U64)] = entry
-    if dropped:
-        log("warn", f"{dropped} stored idioms do not fit the view's {8 * size}-bit addresses and are ignored")
-    return state
+        return {}, StateRead()
+    for reason, count in read.reasons().items():
+        log("warn", f"at least {count} stored sites were ignored ({reason}); they are kept in the stored state")
+    return {(e.arch, (start + e.offset) & U64): e for e in read.entries}, read
+
+
+def load_state(bv, cancelled: Cancelled = None) -> Dict[Tuple[str, int], StateEntry]:
+    """The applied idioms stored in the view, keyed by ``(arch name, jump address)`` (empty when corrupt); sites
+    that cannot be read (say, too wide for the view) are left out with a warning, and writing keeps them."""
+    return _read_stored(bv, cancelled)[0]
 
 
 # --------------------------------------------------------------------------- scanning
@@ -820,6 +810,7 @@ class Scan:
     solved: List[SolvedRow] = field(default_factory=list)
     sites: int = 0
     truncated: bool = False
+    ignored: int = 0  # unreadable stored sites
 
 
 def _table_var(bv, address: int) -> Optional[TableVar]:
@@ -948,7 +939,9 @@ def remaining_row(bv, ctx: SiteContext, *, max_entries: int, lookup_limit: int,
     guess = suggest(shapes, reader, ctx.info, ctx.segments, ctx.hull, source=ctx.site.source,
                     other_starts=ctx.other_starts, soft_starts=ctx.orphans, code_check=code_check(bv, ctx, cancelled),
                     should_cancel=cancelled)
-    return RemainingRow(ctx.site, extent, format_idiom(guess) if guess is not None else None, writable, over)
+    note = "" if cases_fit(extent.first_index, extent.count) else \
+        f"the first index {extent.first_index} gives no 64-bit cases: first= is 0"
+    return RemainingRow(ctx.site, extent, format_idiom(guess) if guess is not None else None, writable, over, note)
 
 
 def _analysis_pending(ctx: SiteContext) -> bool:
@@ -993,7 +986,8 @@ def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = T
     """Walk every function: solved jumps (stored state), Binary Ninja's resolved jumps (truncation) and, with
     ``unresolved``, the jumps it could not resolve (with hints); ``allow_partial``: see :func:`solved_row`."""
     result = Scan()
-    state = load_state(bv, cancelled)
+    state, read = _read_stored(bv, cancelled)
+    result.ignored = len(read.rejected)
     segments = segment_map(bv)
     functions = list(getattr(bv, "functions", None) or [])
     starts = frozenset(int(f.start) for f in functions)
@@ -1086,6 +1080,7 @@ class ApplySummary:
     cancelled: bool = False
     reverted: bool = False
     stored: bool = True
+    state_ignored: int = 0  # unreadable stored sites, kept
     notes: List[str] = field(default_factory=list)
 
     def rows(self) -> List[Tuple[str, str]]:
@@ -1097,7 +1092,8 @@ class ApplySummary:
                 ("Comments added or updated", str(self.comments)), ("Jumps tagged", str(self.tags)),
                 ("Intruding data variables removed", str(self.intruders_removed)),
                 ("Intruding user data variables kept", str(self.intruders_kept)),
-                (f"Errors (see the log; the first {MAX_LOGGED_ERRORS} are listed)", str(self.errors))]
+                (f"Errors (see the log; the first {MAX_LOGGED_ERRORS} are listed)", str(self.errors))] + \
+            ([("Unreadable stored idioms kept (at least)", str(self.state_ignored))] if self.state_ignored else [])
 
 
 def item_from_solution(ctx: SiteContext, solution: Solution, origin: str = "manual") -> ApplyItem:
@@ -1321,6 +1317,7 @@ class _Writer:
             return
         ctx = item.ctx
         text = tag_text(count, format_idiom(item.idiom))
+        tagged = False
         for function in ctx.functions:
             if replace:
                 try:
@@ -1329,9 +1326,11 @@ class _Writer:
                     self.error(f"could not remove the earlier tag of {ctx.site.source:#x}: {exc}")
             try:
                 function.add_tag(TAG_TYPE, text, ctx.site.source, False, ctx.ref.arch)
+                tagged = True
             except Exception as exc:
                 self.error(f"could not tag {ctx.site.source:#x}: {exc}")
-        self.summary.tags += 1
+        if tagged:
+            self.summary.tags += 1
 
 
 def _up_to_date(item: ApplyItem, desired: List[Branch]) -> bool:
@@ -1371,12 +1370,13 @@ def apply_items(bv, items: Sequence[ApplyItem], options: Optional[ApplyOptions] 
     if progress is not None:
         progress("reading the stored idioms")
     try:
-        state = load_state(bv, cancelled)
+        state, read = _read_stored(bv, cancelled)
     except AnalysisCancelled:  # before the undo step: nothing was changed
         summary.cancelled = True
         log("warn", "cancelled before anything was changed")
         return summary
     start = int(getattr(bv, "start", 0))
+    summary.state_ignored = len(read.rejected)
     undo = _UndoState()
     try:
         with _undo_group(bv) as undo:
@@ -1405,7 +1405,9 @@ def apply_items(bv, items: Sequence[ApplyItem], options: Optional[ApplyOptions] 
                 summary.jumps += 1
             writer.check()
             try:
-                text = encode_state(state.values(), start)
+                # unreadable sites are kept as they are (or nothing is stored)
+                text = encode_state(state.values(), start, keep=read) if read.rejected else \
+                    encode_state(state.values(), start)
             except ParseError as exc:  # LimitError, or an entry the reader would refuse
                 summary.stored = False
                 summary.notes.append(f"the applied idioms were not stored in the view ({exc})")
