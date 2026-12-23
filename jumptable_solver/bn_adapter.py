@@ -995,10 +995,6 @@ def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = T
             _check(cancelled, "cancelled while scanning")
             if progress is not None:
                 progress(f"function {index}/{len(functions)}, {len(seen)} jumps")
-        if len(seen) >= MAX_SITES:
-            result.truncated = True
-            log("warn", f"more than {MAX_SITES} indirect jumps; the rest are not checked")
-            break
         at = "a function"
         try:
             at = f"the function at {int(function.start):#x}"
@@ -1010,33 +1006,33 @@ def scan(bv, *, max_entries: int, lookup_limit: int = 4095, unresolved: bool = T
         sources: Dict[Tuple[str, int], Any] = {}
         for branch in branches:
             sources.setdefault((_arch_name(branch.source_arch), int(branch.source_addr)), branch.source_arch)
-        for key, arch in sources.items():
+        jumps = [(key, arch, True) for key, arch in sources.items()] + \
+            [((_arch_name(arch), int(source)), arch, False) for arch, source in pending]
+        for key, arch, resolved in jumps:
             if key in seen:
                 continue
+            if len(seen) >= MAX_SITES:  # an unchecked jump past the cap: the cap is exact
+                result.truncated = True
+                break
             seen.add(key)
             ctx = prepare(bv, SiteRef(function, arch, key[1]), state=state, segments=segments, starts=starts)
             if ctx.entry is not None:
                 result.solved.append(solved_row(bv, ctx, max_entries=max_entries, allow_partial=allow_partial,
                                                 cancelled=cancelled))
-            elif any(auto for _arch, _address, auto in ctx.current):
-                result.findings.append((check_site(bv, ctx, max_entries=max_entries, cancelled=cancelled), ctx))
-        for arch, source in pending:
-            key = (_arch_name(arch), int(source))
-            if key in seen:
-                continue
-            seen.add(key)
-            ctx = prepare(bv, SiteRef(function, arch, int(source)), state=state, segments=segments, starts=starts)
-            if ctx.entry is not None:
-                result.solved.append(solved_row(bv, ctx, max_entries=max_entries, allow_partial=allow_partial,
-                                                cancelled=cancelled))
-            else:
+            elif not resolved:
                 result.remaining.append(remaining_row(bv, ctx, max_entries=max_entries, lookup_limit=lookup_limit,
                                                       cancelled=cancelled))
+            elif any(auto for _arch, _address, auto in ctx.current):
+                result.findings.append((check_site(bv, ctx, max_entries=max_entries, cancelled=cancelled), ctx))
+        if result.truncated:
+            log("warn", f"more than {MAX_SITES} indirect jumps; the rest are not checked")
+            break
+    gone = ("not checked", "the scan stopped at the jump cap") if result.truncated else \
+        ("missing", "no function contains this jump now")
     for key, entry in state.items():
         if key not in seen:
             site = Site(key[0], key[1], key[1])
-            result.solved.append(SolvedRow(site, format_idiom(entry.idiom), entry.origin, len(entry.targets),
-                                           "missing", "no function contains this jump now"))
+            result.solved.append(SolvedRow(site, format_idiom(entry.idiom), entry.origin, len(entry.targets), *gone))
     result.sites = len(seen)
     return result
 

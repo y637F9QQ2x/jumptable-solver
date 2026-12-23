@@ -50,3 +50,37 @@ def test_a_crowded_bound_is_rejected_as_too_many_to_check():
     assert finding.status == "rejected"
     assert f"more than {adapter.MAX_FOREIGN_CHECKS} data variables inside Binary Ninja's bound" in finding.reason
     assert "too many to check" in finding.reason and "the data variable at" not in finding.reason
+
+
+def test_the_site_cap_is_exact_and_ignores_functions_without_jumps(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_SITES", 1)
+    tail = pic_view()
+    tail.view.add_fake_function(0x401800, 0x401900)  # no indirect jump: nothing is left unchecked
+    scan = adapter.scan(tail.view, max_entries=4096)
+    assert scan.truncated is False and scan.sites == 1 and len(scan.remaining) == 1
+    assert not any("indirect jumps; the rest are not checked" in t for _l, t, _g in bn.LOG)
+    crowded = pic_view()
+    crowded.function.unresolved += [(crowded.arch, 0x401060), (crowded.arch, 0x401070)]
+    bn.LOG.clear()
+    scan = adapter.scan(crowded.view, max_entries=4096)
+    assert scan.truncated is True and scan.sites == 1 and len(scan.remaining) == 1  # one function, no overshoot
+    assert sum("indirect jumps; the rest are not checked" in t for _l, t, _g in bn.LOG) == 1
+    monkeypatch.setattr(adapter, "MAX_SITES", 3)
+    scan = adapter.scan(crowded.view, max_entries=4096)
+    assert scan.truncated is False and scan.sites == 3 and len(scan.remaining) == 3
+
+
+def test_a_stored_idiom_past_the_cut_is_not_checked_rather_than_missing(monkeypatch):
+    from test_adapter import apply_idiom
+
+    fixture = pic_view()
+    apply_idiom(fixture)
+    early = fixture.view.add_fake_function(0x400e00, 0x400f00)  # listed first, so it fills the cap
+    early.unresolved.append((fixture.arch, 0x400e50))
+    monkeypatch.setattr(adapter, "MAX_SITES", 1)
+    scan = adapter.scan(fixture.view, max_entries=4096)
+    (row,) = scan.solved
+    assert scan.truncated and row.site.source == 0x401050
+    assert row.verdict == "not checked" and row.note == "the scan stopped at the jump cap"
+    monkeypatch.setattr(adapter, "MAX_SITES", 100000)
+    assert [row.verdict for row in adapter.scan(fixture.view, max_entries=4096).solved] == ["ok"]

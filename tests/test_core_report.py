@@ -204,3 +204,14 @@ def test_a_scan_cut_at_the_site_cap_reports_lower_bounds():
     assert markdown.index("stopped after") < markdown.index("## Solved")
     for text in (markdown, plaintext):
         assert not any(dash in text for dash in DASHES)
+
+
+def test_a_stored_idiom_past_the_scan_cut_reads_not_checked():
+    unchecked = SolvedRow(SITE, "table=0x2 count=1", "specify", 4, "not checked", "the scan stopped at the jump cap")
+    result = triage([unchecked], [], [], sites_truncated=True)
+    markdown = markdown_report("Report", "a.out", result)
+    plaintext = plaintext_report("Report", "a.out", result)
+    assert "| Solved by this plugin (at least) | 1 |" in markdown and "Solved by this plugin (at least): 1" in plaintext
+    assert "| not checked: the scan stopped at the jump cap |" in markdown
+    assert "(specify, 4 targets, not checked: the scan stopped at the jump cap)" in plaintext
+    assert "no function contains" not in markdown + plaintext

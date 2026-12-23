@@ -560,6 +560,7 @@ def test_a_scan_cut_at_the_site_cap_is_reported(monkeypatch):
     fixture = pic_view(resolved=True, known=5, intruder=True, count=12)
     other = fixture.view.add_fake_function(0x401800, 0x401900)
     other.unresolved.append((fixture.arch, 0x401850))
+    other.add_auto_branches(0x401860, [0x401880])  # a resolved jump past the cap, so Repair (resolved only) is cut too
     assert plugin.triage(fixture.view).sites_truncated is True
     assert plugin.repair(fixture.view, apply=False).triage.sites_truncated is True
     task = plugin.report_command(fixture.view)
