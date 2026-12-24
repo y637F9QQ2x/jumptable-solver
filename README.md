@@ -1,14 +1,14 @@
 # Jump Table Solver
 
-Resolves the switch jump tables that Binary Ninja leaves unresolved or cuts
-short. You describe a table once as a switch idiom (table address, entry count
-and size, signedness, shift, base, first case value, default target, value
-table, strided elements or instruction slots), or the plugin extends a table
-that Binary Ninja stopped at a data variable inside it (experimental). Every
-target is decoded and validated, previewed when `confirmApply` is on and
-Binary Ninja runs with a UI, then applied in one undo step: user indirect
-branches on every function that contains the jump, a typed and named table,
-case comments and a tag on the jump.
+Jump Table Solver resolves the switch jump tables that Binary Ninja leaves
+unresolved or cuts short. You describe a table once as a switch idiom (where
+the table is, how wide its entries are and how an entry becomes a target; see
+[The idiom text](#the-idiom-text)), or the plugin extends a table that Binary
+Ninja stopped at a data variable inside it (experimental). Every target is
+decoded and validated. When `confirmApply` is on and Binary Ninja runs with a
+UI, the targets are previewed before anything changes. The apply is one undo
+step that sets user indirect branches on every function that contains the
+jump, types and names the table, comments the cases and tags the jump.
 
 All commands are in the `Plugins > Jump Table Solver` menu; the settings are
 under `Settings > Jump Table Solver` (keys `jumptable_solver.*`); log messages
@@ -16,63 +16,86 @@ come from the `Jump Table Solver` logger.
 
 ## Features
 
-- **Switch idioms.** One idiom covers the table shapes compilers and
-  protectors emit: absolute pointers (any width, ARM pointers with bit 0 set
-  for Thumb code), offsets from the table, from an explicit base (an `adr`
-  label, the image base for MSVC RVAs) or from the PC (ARM +8, Thumb +4),
-  added or subtracted, sign- or zero-extended and shifted left (AArch64 byte
-  and halfword tables, Thumb-2 `tbb`/`tbh`), big- or little-endian, a
-  separate value table that maps case values to entries (MSVC byte index
-  tables), strided elements with the target at a field offset (VM handler
-  tables) and elements that are instructions (runs of `b` or `jmp` slots).
-- **Pre-filled dialog.** Specify Switch Idiom reads Binary Ninja's own
-  value-set bound of the jump table load (the guard on the index; its lowest
-  value becomes the case value of entry 0) and suggests a shape whose every
-  entry decodes to code. When only an MSVC value table has a bound, the dialog is pre-filled
-  with that value table. The suggestion is never applied without you: you
-  confirm or change it in the dialog, and with `confirmApply` on (the
-  default) and a UI, the preview shows every case, target and check before
-  anything is applied. The dialog also takes an idiom text (such as one the
-  report suggests), which is used instead of the fields when not empty. An
-  answer that is not a valid idiom is reported and the dialog opens again
-  with that answer (up to 16 times; Cancel leaves).
-- **Truncated tables (experimental).** Binary Ninja ends a table at a data
-  variable that starts inside it (binaryninja-api issues #8672 and #4528).
-  Repair Truncated Tables finds resolved jumps whose bound gives more entries
-  than Binary Ninja resolved, confirms the table shape by reproducing Binary
-  Ninja's own targets from the leading entries, validates the new targets and
-  extends the table. Of the value ranges along the index (its definition may
-  carry a wider one, such as 0 to 255 for a byte), the narrowest one is the
-  bound. A bound with no table shape that reproduces Binary Ninja's targets,
-  with several shapes that disagree on the new entries, or with a data
-  variable inside it that is an object of its own (an array such as the next
-  jump table, or an address code refers to) is rejected with the reason. The
-  preview lists every new target, its warnings and the data variables inside
-  each table.
-- **Validation.** A target must be mapped, executable, in a code section and
-  decode as an instruction (Binary Ninja's section semantics and
-  disassembler), aligned for the architecture (Thumb targets to 2 bytes) and
-  outside the table bytes, and must not be the start of another function.
-  Targets far from the function (cold sections), in writable memory, inside
-  an instruction of a basic block Binary Ninja already has, or at the start
-  of a function Binary Ninja created on its own near the jump that nothing
-  else calls (a case block a linear sweep split off) only get a warning; a
-  repair or a suggestion also refuses a target inside an instruction. By
-  default one failing target or unreadable entry blocks the whole idiom.
-- **Report.** Show Report (No Changes) lists the jumps this plugin solved
-  (checked again against the view), the tables that can be repaired, the
-  rejected ones with the reason, and the jumps Binary Ninja could not resolve
-  with hints: Binary Ninja's bound, a suggested idiom text, and pointers to the
-  built-in settings for tables in writable memory and for large tables.
-  A scan checks at most 100,000 indirect jumps; past that the report says
-  so and its counts are lower bounds ("at least").
-- **Non-destructive.** Binary Ninja's own targets are always kept in the
-  branch list, existing user symbols and user types are kept (a user array is
-  only lengthened when its element type matches, and a table with a user data
-  variable inside it is left untyped), only automatically discovered data
-  variables inside a confirmed table are removed (and only when tables are
-  typed), and only this plugin's own comment lines are replaced. Applying the
-  same idiom again changes nothing.
+### Switch idioms
+
+One idiom covers the table shapes that compilers and protectors emit:
+
+- absolute pointers of any width, including ARM pointers with bit 0 set for
+  Thumb code;
+- offsets from the table, from an explicit base (an `adr` label, the image
+  base for MSVC RVAs) or from the PC (ARM +8, Thumb +4), added or subtracted;
+- entries that are sign- or zero-extended and shifted left (AArch64 byte and
+  halfword tables, Thumb-2 `tbb`/`tbh`), big- or little-endian;
+- a separate value table that maps case values to entries (MSVC byte index
+  tables);
+- strided elements with the target at a field offset (VM handler tables);
+- elements that are instructions (runs of `b` or `jmp` slots).
+
+### Pre-filled dialog
+
+Specify Switch Idiom reads Binary Ninja's own value-set bound of the jump
+table load (the guard on the index; its lowest value becomes the case value of
+entry 0) and suggests a shape whose every entry decodes to code. When only an
+MSVC value table has a bound, the dialog is pre-filled with that value table.
+You confirm or change the suggestion in the dialog before it is used.
+
+The dialog also takes an idiom text, such as one the report suggests; when
+that field is not empty it is used instead of the other fields. An answer that
+is not a valid idiom is reported and the dialog opens again with that answer,
+up to 16 times; Cancel leaves.
+
+### Truncated tables (experimental)
+
+Binary Ninja ends a table at a data variable that starts inside it
+(binaryninja-api issues #8672 and #4528). Repair Truncated Tables finds
+resolved jumps whose bound gives more entries than Binary Ninja resolved,
+confirms the table shape by reproducing Binary Ninja's own targets from the
+leading entries, validates the new targets and extends the table.
+
+The bound is the narrowest of the value ranges along the index; the index's
+definition may carry a wider one, such as 0 to 255 for a byte. A bound is
+rejected, with the reason, when no table shape reproduces Binary Ninja's
+targets, when several shapes disagree on the new entries, or when a data
+variable inside it is an object of its own (an array such as the next jump
+table, or an address code refers to). The preview lists every new target, its
+warnings and the data variables inside each table.
+
+### Validation
+
+A target must be mapped, executable, in a code section and decode as an
+instruction (Binary Ninja's section semantics and disassembler). It must also
+be aligned for the architecture (Thumb targets to 2 bytes), lie outside the
+table bytes and not be the start of another function, which is taken as a
+sign of a wrong shape.
+
+Some targets only get a warning: targets far from the function (cold
+sections), in writable memory, or inside an instruction of a basic block
+Binary Ninja already has. The same holds for the start of a function that
+Binary Ninja created on its own within 64 KiB of the jump's functions and
+that no code outside the jump's functions refers to (a case block a linear
+sweep split off); that function is left in place. A repair or a suggestion
+still refuses a target inside an instruction. By default one failing target
+or unreadable entry blocks the whole idiom.
+
+### Report
+
+Show Report (No Changes) lists the jumps this plugin solved (checked again
+against the view), the tables that can be repaired, the rejected ones with the
+reason, and the jumps Binary Ninja could not resolve. For those it gives
+Binary Ninja's bound, a suggested idiom text, and pointers to the built-in
+settings for tables in writable memory and for large tables. A scan checks at
+most 100,000 indirect jumps; past that the report says so and its counts are
+lower bounds ("at least").
+
+### Non-destructive changes
+
+Binary Ninja's own targets of the jump stay in the branch list, and existing
+user symbols and user types are kept. A user array is lengthened only when its
+element type matches, and a table with a user data variable inside it is left
+untyped. Data variables are removed only when they were discovered
+automatically, lie inside a confirmed table and tables are typed. The plugin
+replaces only its own comment lines. Applying the same idiom again changes
+nothing.
 
 ### The idiom text
 
@@ -122,12 +145,12 @@ Notes:
   functions share gets its branches in every one of them.
 - Reading, decoding, validation and scanning run as background tasks with
   Cancel; one command runs per view at a time. Specify Switch Idiom reads the
-  jump in the background, then shows the dialog. With a UI and
-  `confirmApply` on, the preview is shown and a Yes/No question is asked
-  before anything changes (pressing Cancel while the question is open
-  applies nothing); headless runs, and runs with `confirmApply` off, apply
-  directly and, with `showReport` on, show the preview in the report
-  afterwards.
+  jump in the background, then shows the dialog.
+- With a UI and `confirmApply` on, the preview (every case, target and
+  check) is shown and a Yes/No question is asked before anything changes.
+  Pressing Cancel while the question is open applies nothing. Headless runs,
+  and runs with `confirmApply` off, apply directly and, with `showReport` on,
+  show the preview in the report afterwards.
 - Every apply is one undo step, and cancelling while the changes are written
   undoes them. Automatically discovered data variables removed inside a
   table are the exception: their removal is not a user action, so neither
@@ -195,11 +218,11 @@ never changes them: `analysis.conservative.solveIndirectJumpTablesInWritableMemo
 - The plugin works statically from the bytes in the view. Tables that are
   filled at run time, or computed jumps that are not table lookups, need an
   idiom whose entries are already in the view, or a dynamic tool.
-- Binary Ninja already resolves common tables, and two built-in settings
-  cover tables in writable memory and tables over 4095 entries; this plugin
-  does not change them. It does not structure HLIL switches, and it does not
-  apply a shape to an unresolved jump on its own: the dialog and the report
-  only suggest one.
+- Binary Ninja resolves common tables itself, and its two built-in settings
+  cover tables in writable memory and tables over 4095 entries (see
+  Settings). HLIL switch structuring stays with Binary Ninja. For an
+  unresolved jump, the dialog and the report only suggest a shape; it is
+  applied once you confirm it in the dialog.
 - Repair Truncated Tables is experimental: its reading of Binary Ninja's IL
   and value sets has been tested on synthetic IL, not yet measured on real
   binaries across compilers. Check the new targets in the preview. It needs
@@ -213,16 +236,14 @@ never changes them: `analysis.conservative.solveIndirectJumpTablesInWritableMemo
   256 entries per other candidate). A jump that needs more, such as a table
   crafted so that every shape decodes almost all of it, is rejected by Repair
   Truncated Tables and gets no suggested shape.
-- A target that is the start of another function is rejected as a sign of a
-  wrong shape, unless Binary Ninja created that function on its own, within
-  64 KiB of the jump's functions, and no code outside the jump's functions refers to it
-  (a case block a linear sweep split off): that only warns, and the function
-  is left in place. Handler tables whose handlers are functions of their own
-  cannot be applied through the plugin; their branches can still be set from
-  the console with `Function.set_user_indirect_branches`.
-- An idiom adds targets: Binary Ninja's own targets of the jump are always
-  kept, so targets Binary Ninja resolved wrongly cannot be removed through
-  the plugin (use `Function.set_user_indirect_branches` from the console).
+- Handler tables whose handlers are functions of their own cannot be applied
+  through the plugin, because a target at another function's start is
+  rejected (see Validation). Their branches can still be set from the console
+  with `Function.set_user_indirect_branches`.
+- An idiom adds targets. Targets that Binary Ninja resolved wrongly cannot be
+  removed through the plugin, because its own targets are kept (see
+  Non-destructive changes); use `Function.set_user_indirect_branches` from the
+  console.
 - The applied idioms are stored in at most 8 MiB of metadata; beyond that the
   lists of applied targets are left out, and when even that is too much the
   record is not updated (the view's changes are still made, and a warning is
