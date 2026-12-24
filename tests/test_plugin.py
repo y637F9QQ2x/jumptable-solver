@@ -382,7 +382,7 @@ def test_stored_idioms_parse_back():
     assert entry.idiom == parse_idiom(PIC_IDIOM)
 
 
-# --------------------------------------------------------------------------- hardening
+# --------------------------------------------------------------------------- tasks, cancellation and every table shape
 
 
 @pytest.mark.parametrize("make", FIXTURES, ids=lambda f: f.__name__)

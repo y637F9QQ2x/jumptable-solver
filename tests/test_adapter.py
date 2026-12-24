@@ -731,7 +731,7 @@ def test_targets_far_from_every_function_get_view_comments():
     assert adapter._functions_with_jump(view, ctx.ref) == [function]
 
 
-# --------------------------------------------------------------------------- hardening
+# --------------------------------------------------------------------------- limits and edge cases
 
 
 def _strided_jump(resolved: bool):
