@@ -5,10 +5,9 @@ unresolved or cuts short. You describe a table once as a switch idiom (where
 the table is, how wide its entries are and how an entry becomes a target; see
 [The idiom text](#the-idiom-text)), or the plugin extends a table that Binary
 Ninja stopped at a data variable inside it (experimental). Every target is
-decoded and validated. When `confirmApply` is on and Binary Ninja runs with a
-UI, the targets are previewed before anything changes. The apply is one undo
-step that sets user indirect branches on every function that contains the
-jump, types and names the table, comments the cases and tags the jump.
+decoded and validated. The apply is one undo step that sets user indirect
+branches on every function that contains the jump, types and names the table,
+comments the cases and tags the jump.
 
 All commands are in the `Plugins > Jump Table Solver` menu; the settings are
 under `Settings > Jump Table Solver` (keys `jumptable_solver.*`); log messages
@@ -40,9 +39,9 @@ MSVC value table has a bound, the dialog is pre-filled with that value table.
 You confirm or change the suggestion in the dialog before it is used.
 
 The dialog also takes an idiom text, such as one the report suggests; when
-that field is not empty it is used instead of the other fields. An answer that
-is not a valid idiom is reported and the dialog opens again with that answer,
-up to 16 times; Cancel leaves.
+the idiom text field is not empty it is used instead of the other fields. An
+answer that is not a valid idiom is reported and the dialog opens again with
+that answer, up to 16 times; Cancel leaves.
 
 ### Truncated tables (experimental)
 
@@ -93,9 +92,9 @@ Binary Ninja's own targets of the jump stay in the branch list, and existing
 user symbols and user types are kept. A user array is lengthened only when its
 element type matches, and a table with a user data variable inside it is left
 untyped. Data variables are removed only when they were discovered
-automatically, lie inside a confirmed table and tables are typed. The plugin
-replaces only its own comment lines. Applying the same idiom again changes
-nothing.
+automatically and lie inside a confirmed table, and only when tables are
+typed. The plugin replaces only its own comment lines. Applying the same idiom
+again changes nothing.
 
 ### The idiom text
 
@@ -221,8 +220,8 @@ never changes them: `analysis.conservative.solveIndirectJumpTablesInWritableMemo
 - Binary Ninja resolves common tables itself, and its two built-in settings
   cover tables in writable memory and tables over 4095 entries (see
   Settings). HLIL switch structuring stays with Binary Ninja. For an
-  unresolved jump, the dialog and the report only suggest a shape; it is
-  applied once you confirm it in the dialog.
+  unresolved jump, the dialog and the report only suggest a shape; the
+  plugin applies none on its own.
 - Repair Truncated Tables is experimental: its reading of Binary Ninja's IL
   and value sets has been tested on synthetic IL, not yet measured on real
   binaries across compilers. Check the new targets in the preview. It needs
@@ -241,9 +240,9 @@ never changes them: `analysis.conservative.solveIndirectJumpTablesInWritableMemo
   rejected (see Validation). Their branches can still be set from the console
   with `Function.set_user_indirect_branches`.
 - An idiom adds targets. Targets that Binary Ninja resolved wrongly cannot be
-  removed through the plugin, because its own targets are kept (see
-  Non-destructive changes); use `Function.set_user_indirect_branches` from the
-  console.
+  removed through the plugin, because Binary Ninja's own targets are kept
+  (see Non-destructive changes); use `Function.set_user_indirect_branches`
+  from the console.
 - The applied idioms are stored in at most 8 MiB of metadata; beyond that the
   lists of applied targets are left out, and when even that is too much the
   record is not updated (the view's changes are still made, and a warning is
